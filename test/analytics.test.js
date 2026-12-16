@@ -101,3 +101,42 @@ test('named ranges and the full page payload', () => {
   const scoped = analytics(db, TODAY, { propertyId: 99 });
   assert.equal(scoped.headline.ytd.current.revenue, 0, 'property filter applies');
 });
+
+test('next 90 days is compared with what was on the books at this point last year, not last year\'s final figure', () => {
+  const db = openDb();
+  db.exec("INSERT INTO properties(id,name) VALUES(1,'Laramie House'); INSERT INTO rooms(id,property_id,name,qty) VALUES(10,1,'Whole house',1);");
+  const add = db.prepare(`INSERT INTO bookings(id,property_id,room_id,status,channel,arrival,departure,nights,price,booked_at,cancelled_at)
+    VALUES(?,1,10,?,'Airbnb',?,?,2,400,?,?)`);
+  const today = '2026-12-16';
+  // Last year, same 90 days: one stay already booked by 17 Dec 2025, one booked later, one booked early but cancelled
+  // before that date, one booked early and cancelled after it.
+  add.run(1, 'confirmed', '2026-01-09', '2026-01-11', '2025-11-01T12:00:00Z', null);
+  add.run(2, 'confirmed', '2026-02-06', '2026-02-08', '2026-01-20T12:00:00Z', null);
+  add.run(3, 'cancelled', '2026-01-16', '2026-01-18', '2025-10-01T12:00:00Z', '2025-12-01T12:00:00Z');
+  add.run(4, 'cancelled', '2026-01-23', '2026-01-25', '2025-10-01T12:00:00Z', '2026-01-05T12:00:00Z');
+  // This year: one stay on the books so far.
+  add.run(5, 'confirmed', '2027-01-08', '2027-01-10', '2026-11-01T12:00:00Z', null);
+  const h = headline(db, today).next90;
+  assert.equal(h.current.revenue, 400);
+  assert.equal(h.lastYear.revenue, 800, 'bookings 1 and 4 were on the books then; 2 came later, 3 was already cancelled');
+  assert.equal(h.lastYear.nights, 4);
+  assert.match(h.label, /this point last year/);
+  const [, jan] = pace(db, today);
+  assert.equal(jan.lastYearAtThisPoint.revenue, 800, 'the same figure the pace table shows');
+  assert.equal(headline(db, today).ytd.current.revenue, 800, 'the other cards are finished periods, counted as before');
+});
+
+test('an inquiry or request that lapsed is not a cancellation', () => {
+  const db = setup();
+  const add = db.prepare(`INSERT INTO bookings(id,property_id,room_id,status,channel,arrival,departure,nights,price,booked_at,cancelled_at,confirmed_at,source)
+    VALUES(?,1,10,'cancelled','Airbnb',?,?,2,400,'2026-09-01T10:00:00Z','2026-09-03T10:00:00Z',?,'beds24')`);
+  const signal = db.prepare("INSERT INTO demand_signals(booking_id,kind,arrival,departure,seen_at) VALUES(?,?,'2026-10-08','2026-10-10','2026-09-01')");
+  add.run(7, '2026-10-08', '2026-10-10', null); signal.run(7, 'inquiry');                                   // asked, never booked
+  add.run(8, '2026-10-12', '2026-10-14', '2026-09-02T10:00:00Z'); signal.run(8, 'request');                // accepted, then cancelled
+  add.run(9, '2026-10-14', '2026-10-16', null); signal.run(9, 'request');                                  // accepted between two looks
+  db.prepare("INSERT INTO booking_snapshots(booking_id,arrival,departure,status) VALUES(9,'2026-10-14','2026-10-16','confirmed')").run();
+  const c = cancellations(db, '2026-10-01', '2026-11-01');
+  assert.equal(c.bookings, 5, 'Cat, Dan, Eve and the two that really were bookings');
+  assert.equal(c.cancelled, 3);
+  assert.equal(c.lostRevenue, 1200);
+});

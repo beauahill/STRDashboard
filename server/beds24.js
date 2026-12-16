@@ -63,9 +63,16 @@ export class Beds24Client {
     setSetting(this.db, 'beds24_token_exp', Date.now() + (expiresIn - 300) * 1000);
   }
 
+  // One refresh at a time: the sync, door codes, messages and the pages all ask for a token, and when it has just
+  // expired each of them would otherwise fetch its own.
+  #refreshing = null;
   async #token(force = false) {
     const cached = getSetting(this.db, 'beds24_token');
     if (!force && cached && Number(getSetting(this.db, 'beds24_token_exp')) > Date.now()) return cached;
+    return this.#refreshing ||= this.#refresh().finally(() => { this.#refreshing = null; });
+  }
+
+  async #refresh() {
     const refresh = getSetting(this.db, 'beds24_refresh_token');
     if (!refresh) throw Object.assign(new Error('Not connected to Beds24'), { status: 400 });
     const res = await this.#call(`${BASE}/authentication/token`, { headers: { refreshToken: refresh } });
