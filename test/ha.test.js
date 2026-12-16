@@ -411,3 +411,141 @@ test('freeze protection tries again ten minutes after a failed call, and says so
     ['climate.set_temperature', { entity_id: 'climate.living_room', temperature: 50 }]]);
   assert.deepEqual({ ...db.prepare("SELECT ok, notify FROM ha_actions WHERE kind = 'freeze' ORDER BY id").all().at(-1) }, { ok: 1, notify: 1 });
 });
+
+test('pre-heat keeps trying while the thermostat is offline, and warms the house when it comes back', async () => {
+  const { db, ha } = await connected();
+  saveHASettings(db, { climate: { propertyId: 1, enabled: true, thermostats: ['climate.living_room'] } });
+  await poll(db, ha, NOW);                              // eco
+  const preheat = T('2026-10-14T19:00:00Z');            // 3 hours before the 4 PM check-in
+  ha.set('climate.living_room', 'unavailable');
+  for (let m = 0; m < 45; m++) await poll(db, ha, preheat + m * 60e3);
+  assert.equal(ha.calls.length, 1, 'nothing can be set while it is offline');
+  const fails = db.prepare("SELECT at, notify FROM ha_actions WHERE kind = 'climate' AND ok = 0 ORDER BY id").all();
+  const mins = fails.map(f => (Date.parse(f.at) - preheat) / 60e3);
+  assert.deepEqual(mins, [0, 1, 2, 3, 4, 34], 'the first five tries and the reminder are logged, not every retry');
+  assert.deepEqual(fails.map(f => f.notify), [1, 0, 0, 0, 0, 1], 'the phone hears at once and again half an hour later');
+  const tries = JSON.parse(getSetting(db, 'ha_climate_last'))['climate.living_room'];
+  assert.equal(tries.fails, 9, 'five tries a minute apart, then every ten minutes (minutes 14, 24, 34, 44)');
+  ha.set('climate.living_room', 'heat');
+  await poll(db, ha, preheat + 50 * 60e3);
+  await poll(db, ha, preheat + 55 * 60e3);
+  assert.deepEqual(ha.calls.slice(1), [['climate.set_temperature', { entity_id: 'climate.living_room', temperature: 68 }]], 'warmed once, as soon as a retry is due after it is back');
+  const ok = db.prepare("SELECT detail, notify FROM ha_actions WHERE kind = 'climate' AND ok = 1 ORDER BY id DESC").get();
+  assert.match(ok.detail, /heat to 68°F \(after 9 failed tries\)/);
+  assert.equal(ok.notify, 1, 'and the phone hears that it worked');
+  // The same on the way back to eco.
+  const setback = T('2026-10-16T17:30:00Z');
+  ha.set('climate.living_room', 'unavailable');
+  for (let m = 0; m < 12; m++) await poll(db, ha, setback + m * 60e3);
+  ha.set('climate.living_room', 'heat');
+  await poll(db, ha, setback + 20 * 60e3);
+  assert.deepEqual(ha.calls.at(-1), ['climate.set_temperature', { entity_id: 'climate.living_room', temperature: 58 }]);
+});
+
+test('a booking that drops out of the list for a moment mid-stay does not turn the heat down on the guest', async () => {
+  const { db, ha } = await connected();
+  saveHASettings(db, { climate: { propertyId: 1, enabled: true, thermostats: ['climate.living_room'] } });
+  const mid = T('2026-10-15T08:00:00Z');                // 2 AM, guest asleep
+  await poll(db, ha, mid);
+  assert.deepEqual(ha.calls, [['climate.set_temperature', { entity_id: 'climate.living_room', temperature: 68 }]]);
+  ha.set('climate.living_room', 'heat', { temperature: 71 });
+  db.exec("UPDATE bookings SET status = 'request' WHERE id = 1");
+  await poll(db, ha, mid + 60e3);
+  await poll(db, ha, mid + 5 * 60e3);
+  db.exec("UPDATE bookings SET status = 'confirmed' WHERE id = 1");
+  await poll(db, ha, mid + 6 * 60e3);
+  assert.equal(ha.calls.length, 1, 'the guest\'s 71°F is left alone');
+  // A second blip later gets its own wait, and a stay that really is gone goes to eco ten minutes on.
+  db.exec("UPDATE bookings SET status = 'cancelled' WHERE id = 1");
+  await poll(db, ha, mid + 3600e3);
+  await poll(db, ha, mid + 3600e3 + 9 * 60e3);
+  assert.equal(ha.calls.length, 1);
+  await poll(db, ha, mid + 3600e3 + 10 * 60e3);
+  assert.deepEqual(ha.calls.at(-1), ['climate.set_temperature', { entity_id: 'climate.living_room', temperature: 58 }]);
+});
+
+test('the log names the arrival date even with a late check-in time', async () => {
+  const { db, ha } = await connected();
+  setSetting(db, 'door_checkin', '19:00');              // 7 PM in Laramie is already the 15th in UTC
+  saveHASettings(db, { climate: { propertyId: 1, enabled: true, thermostats: ['climate.living_room'] } });
+  await poll(db, ha, T('2026-10-15T02:00:00Z'));
+  assert.match(homeStatus(db, T('2026-10-15T02:00:00Z')).actions[0].detail, /^Guest stay \(Sam Rivers, checking in Oct 14\)/);
+});
+
+test('a stay that is extended after the lock-up ran is locked up again at the new checkout', async () => {
+  const { db, ha } = await connected();
+  saveHASettings(db, { checkoutLock: { propertyId: 1, enabled: true, locks: ['lock.front_door'], minutes: 15 } });
+  ha.set('lock.front_door', 'unlocked');
+  await poll(db, ha, T('2026-10-16T17:15:00Z'));
+  assert.equal(ha.calls.length, 1);
+  db.exec("UPDATE bookings SET departure = '2026-10-17', nights = 3 WHERE id = 1");   // one more night, added that afternoon
+  ha.set('lock.front_door', 'unlocked');
+  await poll(db, ha, T('2026-10-16T18:00:00Z'));
+  assert.equal(ha.calls.length, 1, 'not while they are still staying');
+  await poll(db, ha, T('2026-10-17T17:15:00Z'));
+  assert.deepEqual(ha.calls, [['lock.lock', { entity_id: 'lock.front_door' }], ['lock.lock', { entity_id: 'lock.front_door' }]]);
+  ha.set('lock.front_door', 'unlocked');
+  await poll(db, ha, T('2026-10-17T17:16:00Z'));
+  assert.equal(ha.calls.length, 2, 'still once per checkout');
+});
+
+test('a leak, alarm or freeze alert stays when its sensor drops offline; an offline sensor raises nothing new', async () => {
+  const { db, ha } = await connected();
+  ha.set('binary_sensor.kitchen_leak', 'on');
+  ha.set('sensor.bedroom_temperature', '45');
+  ha.set('climate.living_room', 'heat', { current_temperature: 44 });
+  ha.set('binary_sensor.smoke_alarm', 'unavailable');
+  await poll(db, ha, NOW);
+  ha.set('binary_sensor.kitchen_leak', 'unavailable');
+  ha.set('sensor.bedroom_temperature', 'unknown');
+  ha.set('climate.living_room', 'heat', { current_temperature: null });   // the thermostat answers, without a reading
+  await poll(db, ha, NOW + 60e3);
+  const later = NOW + 40 * 60e3;
+  await poll(db, ha, later);
+  const alerts = activeAlerts(db, later);
+  assert.deepEqual(alerts.map(a => `${a.rule}:${a.entity}`).sort(), ['freeze:climate.living_room', 'freeze:sensor.bedroom_temperature', 'leak:binary_sensor.kitchen_leak',
+    'offline:binary_sensor.kitchen_leak', 'offline:binary_sensor.smoke_alarm', 'offline:sensor.bedroom_temperature']);
+  assert.equal(alerts.find(a => a.entity === 'sensor.bedroom_temperature' && a.rule === 'freeze').title, 'Freeze risk: bedroom temperature at 45°F', 'with the last reading');
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM ha_alert_log WHERE rule IN ('leak','freeze') AND until IS NOT NULL").get().n, 0, 'the episodes are still open');
+  // Back and reading clear: the alerts end.
+  ha.set('binary_sensor.kitchen_leak', 'off');
+  ha.set('sensor.bedroom_temperature', '66');
+  ha.set('climate.living_room', 'heat', { current_temperature: 66 });
+  await poll(db, ha, later + 60e3);
+  assert.deepEqual(activeAlerts(db, later + 60e3).map(a => a.rule), ['offline']);
+});
+
+test('disconnecting, or no longer following a device, ends its open alerts instead of leaving them on later stays', async () => {
+  const { db, ha } = await connected();
+  db.prepare(`INSERT INTO bookings(id,property_id,room_id,status,channel,arrival,departure,nights,guest_name,source) VALUES(2,1,10,'confirmed','VRBO','2026-11-01','2026-11-03',2,'Later Guest','beds24')`).run();
+  ha.set('binary_sensor.kitchen_leak', 'on');
+  ha.set('sensor.living_pm2_5', '90');
+  await poll(db, ha, NOW);
+  const { ['sensor.living_pm2_5']: dropped, ...rest } = haSettings(db).entities;
+  saveEntities(db, rest);
+  assert.ok(db.prepare("SELECT until FROM ha_alert_log WHERE rule = 'air'").get().until, 'the air-quality episode of the dropped sensor is closed');
+  assert.equal(db.prepare("SELECT until FROM ha_alert_log WHERE rule = 'leak'").get().until, null, 'the leak is still going');
+  disconnectHA(db, NOW + 3600e3);
+  assert.equal(db.prepare("SELECT until FROM ha_alert_log WHERE rule = 'leak'").get().until, new Date(NOW + 3600e3).toISOString());
+  ha.set('binary_sensor.kitchen_leak', 'off');
+  await connectHA(db, { url: 'https://ha.example.com/', token: 'good-token' }, ha.fetchImpl);
+  await poll(db, ha, NOW + 2 * 3600e3);
+  assert.deepEqual(stayRecord(db, 2, T('2026-11-04T00:00:00Z')).alerts, [], 'a stay three weeks later has no leak on its record');
+});
+
+test('freeze protection: a fan-only thermostat is not heating, a one-setpoint auto mode is switched to heat, and the floor respects the thermostat\'s minimum', async () => {
+  const { db, ha } = await connected();
+  saveHASettings(db, { climate: { propertyId: 1, enabled: true, thermostats: ['climate.living_room'], freezeFloor: 50 } });
+  const c = new HAClient('https://ha.example.com', 'good-token', ha.fetchImpl);
+  const run = async (state, attrs) => {
+    ha.calls.length = 0; setSetting(db, 'ha_freeze_last', '{}');
+    ha.set('climate.living_room', state, attrs);
+    storeStates(db, haSettings(db), [...ha.states.values()], NOW);
+    await freezeProtect(db, c, NOW, new Set());
+    return ha.calls.map(([name, body]) => [name, body.hvac_mode ?? body.temperature]);
+  };
+  assert.deepEqual(await run('fan_only', { current_temperature: 46, temperature: 68 }), [['climate.set_hvac_mode', 'heat'], ['climate.set_temperature', 50]], 'a 68°F setpoint heats nothing in fan-only');
+  assert.deepEqual(await run('heat', { current_temperature: 46, temperature: 68 }), [], 'already heating to 68°F: nothing to add');
+  assert.deepEqual(await run('auto', { current_temperature: 46, temperature: 45 }), [['climate.set_hvac_mode', 'heat'], ['climate.set_temperature', 50]], 'no low/high pair on this thermostat');
+  assert.deepEqual(await run('off', { current_temperature: 46, temperature: 45, min_temp: 55 }), [['climate.set_hvac_mode', 'heat'], ['climate.set_temperature', 55]], 'not below what the thermostat accepts');
+});

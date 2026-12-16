@@ -110,9 +110,11 @@ export async function connectHA(db, { url, token } = {}, fetchImpl = haFetch) {
   return s;
 }
 
-export function disconnectHA(db) {
+export function disconnectHA(db, now = Date.now()) {
   save(db, { ...haSettings(db), token: '', climate: Object.fromEntries(Object.entries(haSettings(db).climate).map(([k, v]) => [k, { ...v, enabled: false }])),
     checkoutLock: Object.fromEntries(Object.entries(haSettings(db).checkoutLock).map(([k, v]) => [k, { ...v, enabled: false }])) });
+  // The alerts stop being followed here, so their episodes end here: left open, they'd count against every later stay.
+  db.prepare('UPDATE ha_alert_log SET until = ? WHERE until IS NULL').run(iso(now));
   db.exec('DELETE FROM ha_alerts');
 }
 
@@ -142,7 +144,10 @@ export function saveEntities(db, entities) {
   for (const c of Object.values(s.climate)) c.thermostats = (c.thermostats || []).filter(id => out[id]?.role === 'thermostat');
   for (const c of Object.values(s.checkoutLock)) c.locks = (c.locks || []).filter(id => out[id]?.role === 'lock');
   save(db, s);
-  db.prepare(`DELETE FROM ha_alerts WHERE entity_id NOT IN (SELECT value FROM json_each(?)) AND entity_id != '_ha'`).run(JSON.stringify(Object.keys(out)));
+  // Alerts of devices no longer followed end now (their episodes too, or they'd stay open for good).
+  const kept = JSON.stringify(Object.keys(out));
+  db.prepare(`UPDATE ha_alert_log SET until = ? WHERE until IS NULL AND id IN (SELECT log_id FROM ha_alerts WHERE entity_id NOT IN (SELECT value FROM json_each(?)) AND entity_id != '_ha')`).run(iso(Date.now()), kept);
+  db.prepare(`DELETE FROM ha_alerts WHERE entity_id NOT IN (SELECT value FROM json_each(?)) AND entity_id != '_ha'`).run(kept);
   return out;
 }
 
@@ -274,7 +279,10 @@ export function evaluateAlerts(db, now = Date.now()) {
     // A cleared condition needs to get a little better before it can alert again (no flapping).
     const above = (rule, v, limit, margin) => limit != null && v != null && v > (was(rule) ? limit - margin : limit);
     const below = (rule, v, limit, margin) => limit != null && v != null && v < (was(rule) ? limit + margin : limit);
-    if (['unavailable', 'unknown'].includes(row.state)) { add('offline'); continue; }
+    // A sensor that drops out in the middle of a leak, alarm or freeze hasn't cleared it: the alert stays (with its
+    // last reading) until the sensor is back and reads clear. Nothing new is raised from a missing reading.
+    const keep = (...rules) => { for (const rule of rules) if (was(rule)) add(rule, active.get(`${row.entity_id}|${rule}`).value); };
+    if (['unavailable', 'unknown'].includes(row.state)) { add('offline'); keep('leak', 'safety', 'freeze'); continue; }
     switch (m.role) {
       case 'leak': if (row.state === 'on') add('leak'); break;
       case 'safety': if (row.state === 'on') add('safety'); break;
@@ -285,6 +293,7 @@ export function evaluateAlerts(db, now = Date.now()) {
       case 'battery': { const v = num(row.state); if (below('battery', v, A.batteryBelow, 5)) add('battery', v); break; }
       case 'thermostat': case 'temperature': {
         const v = m.role === 'thermostat' ? toF(num(a.current_temperature), s.unit) : toF(num(row.state), a.unit_of_measurement || s.unit);
+        if (v == null) keep('freeze');
         if (below('freeze', v, A.freezeBelow, 2)) add('freeze', v);
         if (above('hot', v, A.hotAbove, 2)) add('hot', v);
         break;
@@ -391,9 +400,14 @@ export function climatePhase(cfg, occ, now) {
   return stay ? { phase: 'occupied', key: `occupied:${stay.id}`, stay } : { phase: 'vacant', key: 'vacant' };
 }
 
+const RETRY_EVERY = 10 * 60e3, GONE_WAIT = 10 * 60e3;
+
 /**
  * Set each thermostat once when the phase changes (guests can still adjust it during their stay; it's set back
- * after they leave). `force` re-applies the current phase. Failures retry each minute, up to 5 times, and notify once.
+ * after they leave). `force` re-applies the current phase. A failure is retried for as long as the phase lasts (a
+ * thermostat offline when pre-heat is due must still be warmed up when it comes back): every minute for the first
+ * five tries, then every ten minutes. The phone is told at the first failure, again half an hour later, then every
+ * six hours, and when it finally works.
  */
 export async function runClimate(db, c, now = Date.now(), { force = false, propertyId = null } = {}) {
   const s = haSettings(db);
@@ -402,21 +416,32 @@ export async function runClimate(db, c, now = Date.now(), { force = false, prope
   for (const pid of Object.keys(s.climate).map(Number)) {
     const cfg = climateFor(s, pid);
     if (!cfg.enabled || (propertyId && pid !== propertyId)) continue;
-    const ph = climatePhase(cfg, occupancy(db, pid, now), now);
+    const occ = occupancy(db, pid, now);
+    const ph = climatePhase(cfg, occ, now);
     const target = ph.phase === 'occupied' ? { heat: cfg.occupiedHeat, cool: cfg.occupiedCool } : { heat: cfg.vacantHeat, cool: cfg.vacantCool };
-    const label = ph.phase === 'occupied' ? `Guest stay (${ph.stay.guest_name || 'guest'}, checking in ${new Date(ph.stay.checkInAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })})` : 'No guests (eco)';
+    const label = ph.phase === 'occupied' ? `Guest stay (${ph.stay.guest_name || 'guest'}, checking in ${new Date(ph.stay.arrival + 'T00:00:00Z').toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })})` : 'No guests (eco)';
     for (const id of cfg.thermostats) {
       const l = last[id] || {};
-      if (!force && l.key === ph.key) continue;
+      if (!force && l.key === ph.key && !l.gaveUp) { delete l.goneAt; continue; }   // gaveUp: an older version stopped after five tries
+      // The stay this thermostat was set for has vanished from the bookings rather than ended (Beds24 can show a
+      // booking in another status for a moment): wait a little before turning the heat down on a guest in the house.
+      if (!force && ph.phase === 'vacant' && l.key?.startsWith('occupied:') && !occ.stays.some(b => `occupied:${b.id}` === l.key)) {
+        if (!l.goneAt) last[id] = { ...l, goneAt: now };
+        if (now - last[id].goneAt < GONE_WAIT) continue;
+      }
+      const f = l.failKey === ph.key ? l : {};
+      if (!force && f.fails >= 5 && now - (f.failedAt || 0) < RETRY_EVERY) continue;
       try {
         const { detail, changed } = await setThermostat(c, stateOf(db, id), target, cfg.offMode, s.unit);
-        logAction(db, now, id, 'climate', `${label}: ${detail}`, true);
+        logAction(db, now, id, 'climate', `${label}: ${detail}${f.fails ? ` (after ${f.fails} failed ${f.fails === 1 ? 'try' : 'tries'})` : ''}`, true, !!f.fails);
         last[id] = { key: ph.key, at: now };
         done.push({ id, phase: ph.phase, detail, changed });
       } catch (e) {
-        const fails = l.failKey === ph.key ? (l.fails || 0) + 1 : 1;
-        logAction(db, now, id, 'climate', `${label}: couldn't set it (${e.message})`, false, fails === 1);
-        last[id] = fails >= 5 ? { key: ph.key, at: now, gaveUp: true } : { ...l, failKey: ph.key, fails };
+        const fails = (f.fails || 0) + 1;
+        const tell = fails === 1 || now - (f.toldAt || 0) >= (f.told > 1 ? 6 * 3600e3 : 30 * 60e3);
+        // Every early try is logged; after that only the ones the phone hears about, so the log isn't all retries.
+        if (fails <= 5 || tell) logAction(db, now, id, 'climate', `${label}: couldn't set it (${e.message})${fails > 1 && tell ? `, still failing after ${fails} tries` : ''}`, false, tell);
+        last[id] = { ...l, failKey: ph.key, fails, failedAt: now, toldAt: tell ? now : f.toldAt, told: (f.told || 0) + (tell ? 1 : 0) };
       }
     }
   }
@@ -440,18 +465,21 @@ export async function freezeProtect(db, c, now = Date.now(), skip = new Set()) {
       if (skip.has(id) || !row || ['unavailable', 'unknown'].includes(row.state) || now - (r.at || 0) < 6 * 3600e3 || now - (r.failedAt || 0) < 10 * 60e3) continue;
       const cur = toF(num(row.attributes.current_temperature), s.unit);
       const set = toF(num(row.attributes.temperature ?? row.attributes.target_temp_low), s.unit);
-      if (cur == null || cur >= cfg.freezeFloor + 2 || (row.state !== 'off' && row.state !== 'cool' && set != null && set >= cfg.freezeFloor)) {
+      // Only a heating mode with a setpoint at or above the floor is already protecting the house (fan-only or dry isn't).
+      if (cur == null || cur >= cfg.freezeFloor + 2 || (['heat', 'heat_cool', 'auto'].includes(row.state) && set != null && set >= cfg.freezeFloor)) {
         if (r.fails) recent[id] = { at: r.at };   // warm again without us: the next failure is a new episode
         continue;
       }
       try {
-        const range = row.state === 'heat_cool' || row.state === 'auto';
+        // Range modes take a low and high setpoint, not a single temperature (an "auto" with one setpoint is switched to heat).
+        const range = (row.state === 'heat_cool' || row.state === 'auto') && 'target_temp_low' in row.attributes;
         if (row.state !== 'heat' && !range) await c.call('climate', 'set_hvac_mode', { entity_id: id, hvac_mode: 'heat' });
-        // Range modes take a low and high setpoint, not a single temperature.
+        // Kept within what the thermostat accepts, or Home Assistant refuses the whole call.
+        const conv = f => clamp(fromF(f, s.unit), num(row.attributes.min_temp), num(row.attributes.max_temp));
         if (range) {
           const high = Math.max(toF(num(row.attributes.target_temp_high), s.unit) ?? 0, cfg.freezeFloor + 10);
-          await c.call('climate', 'set_temperature', { entity_id: id, target_temp_low: fromF(cfg.freezeFloor, s.unit), target_temp_high: fromF(high, s.unit) });
-        } else await c.call('climate', 'set_temperature', { entity_id: id, temperature: fromF(cfg.freezeFloor, s.unit) });
+          await c.call('climate', 'set_temperature', { entity_id: id, target_temp_low: conv(cfg.freezeFloor), target_temp_high: conv(high) });
+        } else await c.call('climate', 'set_temperature', { entity_id: id, temperature: conv(cfg.freezeFloor) });
         logAction(db, now, id, 'freeze', `Freeze protection: the house was at ${cur}°F, so the heat was set to ${cfg.freezeFloor}°F`, true, true);
         recent[id] = { at: now };
       } catch (e) {
@@ -481,7 +509,7 @@ export async function runCheckoutLocks(db, c, now = Date.now()) {
       if (occ.current && occ.current.id !== b.id) continue;
       const who = `${b.guest_name || 'the guest'}'s checkout`;
       for (const id of cfg.locks) {
-        const key = `checkout:${b.id}:${id}`;
+        const key = `checkout:${b.id}:${b.departure}:${id}`;   // per departure date: an extended stay is locked up again
         if (isDone.get(key)) continue;
         const row = stateOf(db, id);
         if (row?.state === 'locked') { markDone.run(key, iso(now)); logAction(db, now, id, 'lock', `Already locked after ${who}`, true); continue; }
