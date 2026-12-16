@@ -11,6 +11,7 @@ import { loadDemo, clearDemo } from './demo.js';
 import { readGuestyExport, importGuesty, dedupeImported, removeGuestyImport, forgetStaleSeparate } from './guesty.js';
 import { syncCalendar, readDays, planChanges, applyChanges, recentChanges } from './rates.js';
 import { SeamClient } from './seam.js';
+import { rateGuard, guardStatus, guardNotices, fixReview, dismissReview } from './rateguard.js';
 import { feedToken, icsForRoom, turnovers } from './cleaning.js';
 import { FIELDS as LISTING_FIELDS, fetchListing, diffListing, saveListing, listingLog } from './listing.js';
 import { analytics } from './analytics.js';
@@ -136,9 +137,13 @@ async function runSync(opts) {
     try { recordSignals(db); } catch (e) { console.error('demand signals failed:', e.message); }
     if (beds24.scopes === null) await beds24.refreshScopes().catch(() => {});
     // Prices are a separate permission in Beds24; a read-only or bookings-only code shouldn't fail the whole sync.
+    let calendarError = null;
     try { await syncCalendar(db, beds24); setSetting(db, 'calendar_error', null); }
-    catch (e) { setSetting(db, 'calendar_error', e.message); }
+    catch (e) { calendarError = e.message; setSetting(db, 'calendar_error', e.message); }
     await runDoorCodes().catch(() => {});
+    // Nights that have newly come into the booking window get a price before anything else can sell them.
+    try { await rateGuard(db, beds24, localToday(doorSettings(db).tz), { calendarError }); }
+    catch (e) { console.error(e.message); }
     try { await autoPrice(db, beds24, localToday(doorSettings(db).tz)); setSetting(db, 'pricing_error', null); }
     catch (e) { setSetting(db, 'pricing_error', e.message); }
     try { await syncMessages(db, beds24); setSetting(db, 'messages_error', null); }
@@ -394,11 +399,22 @@ async function api(req, res, url) {
         suggestions: listSuggestions(db, { today }), scout: scoutStatus(db),
         canWrite: beds24.connected && beds24.canWriteInventory !== false, connected: beds24.connected,
         lastAuto: getSetting(db, `pricing_auto_${room.id}`), error: getSetting(db, 'pricing_error'),
+        guard: guardStatus(db, room.id, today),
       });
     }
     case 'POST /api/pricing/settings': {
       const b = await readJson(req);
       return send(res, 200, savePricingSettings(db, Number(b.roomId), b));
+    }
+    case 'POST /api/pricing/guard': {
+      const { roomId, action } = await readJson(req);
+      const today = localToday(doorSettings(db).tz);
+      if (!db.prepare('SELECT 1 FROM rooms WHERE id = ? AND id > 0').get(Number(roomId))) return send(res, 400, { error: 'Choose a room that exists in Beds24.' });
+      if (action === 'dismiss') return send(res, 200, dismissReview(db, Number(roomId), today));
+      if (action !== 'raise') return send(res, 400, { error: 'Choose to raise the nights or leave them.' });
+      if (!beds24.connected) return send(res, 400, { error: 'Connect Beds24 first.' });
+      if (beds24.canWriteInventory === false) return send(res, 403, { error: 'Your Beds24 invite code can\'t change prices. Create one with write access to Inventory and paste it in Settings.' });
+      return send(res, 200, await fixReview(db, beds24, Number(roomId), today));
     }
     case 'POST /api/pricing/suggest': {
       const { roomId } = await readJson(req);
@@ -734,6 +750,8 @@ async function api(req, res, url) {
         JOIN automations a ON a.id = s.automation_id LEFT JOIN bookings b ON b.id = s.booking_id
         WHERE (s.status = 'failed' AND s.updated_at >= ?) OR (s.status = 'waiting' AND s.scheduled_at <= ?)
         ORDER BY s.updated_at DESC LIMIT 5`).all(new Date(Date.now() - 7 * 86400e3).toISOString(), new Date(Date.now() - 3600e3).toISOString());
+      // Nights the rate guard couldn't price, or that sit below last year's rate.
+      if (beds24.connected) sum.rateGuard = guardNotices(db, sum.today).filter(n => n.dashboard);
       if (doorSettings(db).auto) {
         sum.doors = doorCodesFor(db, [...sum.arrivals, ...sum.inHouse, ...sum.upcoming].map(b => b.id));
         // Guests in the house or arriving within 3 days without a working code on every lock (or no lock at all).

@@ -24,6 +24,10 @@ export const PRICING_DEFAULTS = {
   gapPct: -15, minStay: 2,
   demand: true, demandStepPct: 5, demandMax: 15,          // inquiries and early pickup: +step% each, at most max%
   auto: false, autoHorizon: 180, autoThreshold: 5, autoMaxChangePct: 25,
+  // A night never starts out below what the same night earned a year earlier; that floor holds until this many days out.
+  lastYear: true, lastYearDays: 90,
+  // The rate guard prices nights as they come into the booking window (see rateguard.js), this many days ahead.
+  guard: true, guardHorizon: 540,
 };
 
 export function pricingSettings(db, roomId) {
@@ -38,6 +42,7 @@ export function pricingSettings(db, roomId) {
 const LABELS = { rounding: 'Round to', minStay: 'Usual minimum stay',
   lastMinuteDays: 'Last-minute days out', lastMinutePct: 'Last-minute % off', farOutDays: 'Far ahead days', farOutPct: 'Far ahead %',
   pacingMax: 'Booking pace %', gapPct: 'Gap nights %', demandStepPct: 'Demand signals % per inquiry', demandMax: 'Demand signals maximum %',
+  lastYearDays: 'Hold last year\'s rate until', guardHorizon: 'Rate guard days ahead',
   autoHorizon: 'Auto-pricing days ahead', autoThreshold: 'Auto-pricing "only if off by"', autoMaxChangePct: 'Auto-pricing max % change per day' };
 
 export function savePricingSettings(db, roomId, input) {
@@ -55,6 +60,7 @@ export function savePricingSettings(db, roomId, input) {
   num('farOutDays', 14, 730, true); num('farOutPct', 0, 50); num('pacingMax', 0, 30); num('gapPct', -60, 0);
   num('minStay', 1, 30, true); num('autoHorizon', 7, 365, true); num('autoThreshold', 0, 500); num('autoMaxChangePct', 5, 100);
   num('demandStepPct', 0, 25); num('demandMax', 0, 50);
+  num('lastYearDays', 0, 365, true); num('guardHorizon', 365, 730, true);
   for (const [k, n] of [['dow', 7], ['season', 12]]) {
     if (input[k] === undefined) continue;
     if (!Array.isArray(input[k]) || input[k].length !== n || !input[k].every(v => Number.isFinite(+v) && +v >= -80 && +v <= 200)) {
@@ -62,7 +68,7 @@ export function savePricingSettings(db, roomId, input) {
     }
     s[k] = input[k].map(Number);
   }
-  for (const k of ['pacing', 'auto', 'demand']) if (input[k] !== undefined) s[k] = !!input[k];
+  for (const k of ['pacing', 'auto', 'demand', 'lastYear', 'guard']) if (input[k] !== undefined) s[k] = !!input[k];
   if (s.min != null && s.max != null && s.min > s.max) throw userError('The minimum price is above the maximum.');
   if (s.auto && !s.base) throw userError('Set a base price before turning on auto-pricing.');
   setSetting(db, `pricing_${roomId}`, JSON.stringify(s));
@@ -110,16 +116,37 @@ const CONFIRMED_EVENTS = [
   { name: 'Laramie Jubilee Days', start: '2027-07-03', end: '2027-07-11', pct: 25, min_stay: 2, source: 'laramiejubileedays.org' },
 ];
 
-/** Add the starter events once. The owner can edit or delete any of them afterwards. */
+/**
+ * Add the starter events once, and keep the yearly ones (holidays, commencement, move-in) rolling forward: every run
+ * adds the years that have come into view, about two years ahead, so a date never opens for booking before its event
+ * exists. A new year copies the owner's latest price change and minimum stay for that event. Rows can be edited or
+ * deleted afterwards: a deleted one isn't added back, and a yearly event whose every row was deleted stops for good.
+ */
 export function seedEvents(db, today) {
-  if (getSetting(db, 'pricing_events_seeded')) return;
-  const year = +today.slice(0, 4);
-  const add = db.prepare('INSERT INTO pricing_events(name,start_date,end_date,pct,min_stay,source) VALUES(?,?,?,?,?,?)');
-  for (const e of [...CONFIRMED_EVENTS, ...recurringEvents(year), ...recurringEvents(year + 1)]) {
-    if (e.end < today) continue;
-    add.run(e.name, e.start, e.end, e.pct, e.min_stay ?? null, e.source || (e.estimated ? 'estimated: check the date' : 'holiday'));
+  const first = !getSetting(db, 'pricing_events_seeded');
+  const add = db.prepare('INSERT INTO pricing_events(name,start_date,end_date,pct,min_stay,source,series) VALUES(?,?,?,?,?,?,?)');
+  const from = +today.slice(0, 4), to = +addDays(today, 760).slice(0, 4);
+  const names = recurringEvents(from).map(e => e.name);
+  if (first) {
+    for (const e of CONFIRMED_EVENTS) if (e.end >= today) add.run(e.name, e.start, e.end, e.pct, e.min_stay ?? null, e.source, null);
+  } else {
+    // Rows from before yearly events were tracked: recognised by name.
+    db.prepare(`UPDATE pricing_events SET series = name WHERE series IS NULL AND name IN (${names.map(() => '?').join(',')})`).run(...names);
+  }
+  // The last year already handled: stored, or (first run of this version on an older install) the latest one present.
+  const done = first ? from - 1 : Number(getSetting(db, 'pricing_events_year'))
+    || Number(db.prepare('SELECT MAX(start_date) d FROM pricing_events WHERE series IS NOT NULL').get().d?.slice(0, 4)) || to;
+  const latest = db.prepare('SELECT pct, min_stay FROM pricing_events WHERE series = ? ORDER BY start_date DESC LIMIT 1');
+  for (let year = Math.max(from, done + 1); year <= to; year++) {
+    for (const e of recurringEvents(year)) {
+      if (e.end < today) continue;
+      const prev = latest.get(e.name);
+      if (!first && !prev) continue;   // the owner removed this event altogether
+      add.run(e.name, e.start, e.end, prev?.pct ?? e.pct, prev ? prev.min_stay : e.min_stay ?? null, e.estimated ? 'estimated: check the date' : 'holiday', e.name);
+    }
   }
   setSetting(db, 'pricing_events_seeded', '1');
+  setSetting(db, 'pricing_events_year', Math.max(done, to));
 }
 
 export const listEvents = db => db.prepare('SELECT * FROM pricing_events ORDER BY start_date').all();
@@ -173,8 +200,34 @@ export function monthlyPace(db, roomId, today, months = 12) {
   return out;
 }
 
+// ---------- Last year's rates ----------
+/**
+ * What each night in [start, start + days) earned a year earlier: the same weekday 52 weeks back, so a Saturday is
+ * compared with a Saturday and a weekend event with its weekend. Two kinds of evidence, the higher one wins: what a
+ * guest actually paid per night for a stay over that night, and the price the calendar showed for it. Imported Guesty
+ * stays include the cleaning fee in their total, so it comes off first when the fee is known.
+ */
+export function lastYearRates(db, roomId, start, days, { cleaningFee = cleaningFeeOf(db, roomId) } = {}) {
+  const from = addDays(start, -364), to = addDays(from, days);
+  const out = new Map();
+  const put = (date, rate, kind, stay) => {
+    const d = addDays(date, 364), was = out.get(d);
+    if (rate > 0 && !(was?.rate >= rate)) out.set(d, { rate, kind, on: date, ...(stay && { stay }) });
+  };
+  for (const r of db.prepare('SELECT date, price FROM calendar_days WHERE room_id = ? AND date >= ? AND date < ? AND price > 0').all(roomId, from, to)) {
+    put(r.date, r.price, 'listed');
+  }
+  for (const b of db.prepare(`SELECT arrival, departure, nights, price, source FROM bookings WHERE room_id = ? AND status IN ('confirmed','new')
+      AND price > 0 AND nights > 0 AND arrival < ? AND departure > ?`).all(roomId, to, from)) {
+    const rate = (b.price - (b.source === 'guesty' && cleaningFee > 0 ? cleaningFee : 0)) / b.nights;
+    for (let d = b.arrival > from ? b.arrival : from; d < b.departure && d < to; d = addDays(d, 1)) put(d, rate, 'booked', [b.arrival, b.departure]);
+  }
+  return out;
+}
+
 // ---------- Recommendations ----------
 const roundTo = (v, step) => Math.round(v / step) * step;
+const longDate = d => new Date(d + 'T00:00:00Z').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
 /** Round to the owner's step, then keep within the floor and ceiling (rounding towards them, never past). */
 export function limitPrice(raw, s, notes = []) {
   const step = s.rounding || 1;
@@ -200,6 +253,7 @@ export function recommend(db, roomId, { start, days = 365, today } = {}) {
   const events = db.prepare('SELECT * FROM pricing_events WHERE end_date >= ? AND start_date < ?').all(today, addDays(end, 30));
   const pace = s.pacing ? monthlyPace(db, roomId, today, Math.ceil(diffDays(today, end) / 30) + 1) : {};
   const signals = demandSignals(db, roomId, today, s);
+  const lastYear = s.lastYear ? lastYearRates(db, roomId, start, days) : new Map();
   const eventOn = d => events.filter(e => e.start_date <= d && e.end_date >= d).sort((a, b) => b.pct - a.pct)[0];
   const demandOf = d => signals.score(d, { event: eventOn(d), pace: pace[d.slice(0, 7)] });
 
@@ -251,11 +305,19 @@ export function recommend(db, roomId, { start, days = 365, today } = {}) {
     const gap = gapLen.get(d);
     if (gap) pct(`Gap night (${gap}-night gap between stays)`, s.gapPct);
 
-    const notes = [];
-    const price = limitPrice(factors.slice(1).reduce((v, f) => v * (1 + f.pct / 100), s.base), s, notes);
+    let notes = [];
+    let price = limitPrice(factors.slice(1).reduce((v, f) => v * (1 + f.pct / 100), s.base), s, notes);
+    // Far enough ahead, a night never starts below what the same night earned last year: the calculation above knows
+    // nothing about a weekend that sold high for a reason nobody wrote down. Closer in, the usual rules take over.
+    const ly = lastYear.get(d), held = !!ly && out >= s.lastYearDays && ly.rate > price;
+    if (held) {
+      notes = [`Held at last year's rate: ${ly.kind === 'booked' ? `a guest paid $${Math.round(ly.rate)} a night` : `it was listed at $${Math.round(ly.rate)}`} for ${longDate(ly.on)}${s.lastYearDays ? `. Released ${s.lastYearDays} days before the night` : ''}`];
+      price = limitPrice(ly.rate, s, notes);
+    }
     const minStay = gap ? gap : minStayOn(d);
     nights.push({ date: d, price, minStay, factors, notes, event: ev?.name || null, gap: gap || null,
-      current: cur?.price ?? null, currentMinStay: cur?.minStay ?? null, demand: demandOf(d) });
+      current: cur?.price ?? null, currentMinStay: cur?.minStay ?? null, demand: demandOf(d),
+      lastYear: ly ? { rate: Math.round(ly.rate * 100) / 100, kind: ly.kind, on: ly.on, held } : null });
   }
   return { settings: s, nights, pace, signals: {
     asked: signals.asked.rows, pickup: signals.pickup.rows, usualLead: signals.pickup.usual, pickupThreshold: signals.pickup.threshold,

@@ -3,9 +3,10 @@
 // notifications were switched on (or older than a day) is ever sent.
 import { randomBytes } from 'node:crypto';
 import { getSetting, setSetting } from './db.js';
-import { doorAlerts } from './doors.js';
+import { doorAlerts, doorSettings, localToday } from './doors.js';
 import { upsertBookings } from './sync.js';
 import { homeNotifications } from './ha.js';
+import { guardNotices } from './rateguard.js';
 
 const userError = msg => Object.assign(new Error(msg), { status: 400 });
 export const NOTIFY_DEFAULTS = {
@@ -197,6 +198,16 @@ export function collect(db, now = Date.now()) {
       out.push({ title: `Event scout found ${plural(found.length, 'event')} that may raise prices`,
         message: found.slice(0, 5).map(e => `${short(e.start_date)}: ${e.name}`).join('\n') + (found.length > 5 ? `\n…and ${found.length - 5} more` : ''),
         tags: ['calendar'], priority: 3, click: link('/#/pricing'), refs: found.map(e => ['scout', e.id]), time: Math.max(...found.map(e => at(e.found_at))) });
+    }
+  }
+  // The rate guard: a night it couldn't price, a default price it caught, or nights sitting below last year's rate.
+  if (s.pricing && getSetting(db, 'beds24_refresh_token')) {
+    let notices = [];
+    try { notices = guardNotices(db, localToday(doorSettings(db).tz, now)); } catch (e) { console.error('rate guard notices failed:', e.message); }
+    for (const g of notices) {
+      if (!g.push || !pending('rateguard', g.ref)) continue;
+      out.push({ title: g.title, message: g.message, tags: [g.level === 'info' ? 'chart_with_upwards_trend' : 'warning'], priority: g.level === 'info' ? 3 : 4,
+        click: link('/#/pricing'), refs: [['rateguard', g.ref]], time: now });
     }
   }
   return out.sort((a, b) => a.time - b.time);
