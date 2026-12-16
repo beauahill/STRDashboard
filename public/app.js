@@ -377,10 +377,12 @@ function renderGuestyPreview(csv, { summary: s, rooms }) {
       <li><span>Statuses in file</span><span class="sub">${counts(s.statuses)}</span></li>
       ${s.nightsMismatch ? `<li><span>Night counts that didn't match dates</span><span class="sub">${s.nightsMismatch} (dates were used)</span></li>` : ''}
     </ul>
-    ${listings.map(l => `<label class="sub">Guesty listing <b>${esc(l)}</b> (${s.listings[l]}) belongs to: ${select(l)}</label>`).join('')}
+    ${listings.map(l => rooms.length ? `<label class="sub">Guesty listing <b>${esc(l)}</b> (${s.listings[l]}) belongs to: ${select(l)}</label>`
+      : `<div class="sub">Guesty listing <b>${esc(l)}</b> (${s.listings[l]}): kept as its own property for now. It moves onto your Beds24 property once Beds24 is connected (when Beds24 has one room).</div>`).join('')}
     <button class="primary" id="gimp" ${s.imported ? '' : 'disabled'}>Import ${s.imported} stays</button>`;
   $('#gimp').onclick = () => {
-    const mapping = Object.fromEntries([...document.querySelectorAll('[data-listing]')].map(x => [x.dataset.listing, x.value]));
+    // With nothing to choose between (Beds24 not connected yet) no choice is sent: "new" would mean "keep it separate for good".
+    const mapping = Object.fromEntries([...document.querySelectorAll('select[data-listing]')].map(x => [x.dataset.listing, x.value]));
     act(async () => {
       const r = await api('/import/guesty', { method: 'POST', body: { csv, mapping } });
       alert(`Imported ${r.imported} stays from Guesty.` + (r.duplicates ? ` ${r.duplicates} were already in Beds24 and were skipped.` : ''));
