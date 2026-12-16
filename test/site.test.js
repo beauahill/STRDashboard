@@ -108,3 +108,23 @@ test('the page escapes text, never shows bookings, and the terms fill in the tim
   const terms = renderTerms(db, siteSettings(db, 500), { base: '/stay/laramie-retreat' });
   assert.match(terms, /Check-in is from 4 PM and checkout is by 11 AM/);
 });
+
+test('optional site fields can be cleared to empty, null restores defaults, spoofed photos are rejected, and terms hides back link when disabled', () => {
+  const db = setup();
+  saveSite(db, 500, { perk: '', houseRules: '', agreement: '' });
+  const cleared = siteSettings(db, 500);
+  assert.equal(cleared.perk, '');
+  assert.equal(cleared.houseRules, '');
+  assert.equal(cleared.agreement, '');
+  saveSite(db, 500, { houseRules: null, agreement: null });
+  const reset = siteSettings(db, 500);
+  assert.equal(reset.houseRules, 'No parties.');
+  assert.equal(reset.agreement, AGREEMENT_TEMPLATE);
+
+  assert.throws(() => addPhoto(db, 500, {
+    dataUrl: 'data:image/png;base64,' + Buffer.from('<svg onload=alert(1)>').toString('base64'),
+  }), /valid JPEG, PNG/i);
+
+  const termsOff = renderTerms(db, siteSettings(db, 500), { base: '/stay/laramie-retreat', showBack: false });
+  assert.ok(!termsOff.includes('← '), 'no broken back link when booking site is disabled');
+});

@@ -15,7 +15,7 @@ export async function syncCalendar(db, client, start = localToday(doorSettings(d
   if (!roomIds.length) return { rooms: 0 };
   const rows = await client.getAll('/inventory/rooms/calendar', {
     startDate: start, endDate: end, roomId: roomIds,
-    includePrices: true, includeMinStay: true, includeNumAvail: true, includeOverride: true,
+    includePrices: true, includeMinStay: true, includeNumAvail: true, includeOverride: true, includeOverrides: true,
   });
   const del = db.prepare('DELETE FROM calendar_days WHERE room_id = ? AND date BETWEEN ? AND ?');
   const put = db.prepare(`INSERT OR REPLACE INTO calendar_days(room_id,date,price,min_stay,num_avail,override) VALUES(?,?,?,?,?,?)`);
@@ -63,7 +63,11 @@ export function readDays(db, roomId, start, days) {
 export function planChanges(db, req, today = localToday(doorSettings(db).tz)) {
   const roomId = Number(req.roomId);
   if (!db.prepare('SELECT 1 FROM rooms WHERE id = ? AND id > 0').get(roomId)) throw userError('Choose a room that exists in Beds24.');
-  const isDate = s => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && iso(Date.parse(s)) === s;
+  const isDate = s => {
+    if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+    const t = Date.parse(s);
+    return !Number.isNaN(t) && iso(t) === s;
+  };
   if (!isDate(req.from) || !isDate(req.to)) throw userError('Choose a start and end date.');
   if (req.to < req.from) throw userError('The end date is before the start date.');
   if (req.from < today) throw userError('Past dates can\'t be changed.');

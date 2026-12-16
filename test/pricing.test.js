@@ -271,3 +271,34 @@ test('a failed auto-pricing push stays on the Pricing page while the room waits,
   assert.equal(tries, 2);
   assert.equal(getSetting(db, 'pricing_auto_error_600'), null);
 });
+
+test('history suggestion subtracts cleaning_fee when known, 2-night gaps inside 3-night events get gap pricing, and applyNightly checks minStay', async () => {
+  const db = setup();
+  const ins = db.prepare(`INSERT INTO bookings(id,property_id,room_id,status,channel,arrival,departure,nights,price,cleaning_fee,source) VALUES(?,500,600,'confirmed','Airbnb',?,?,2,500,100,'guesty')`);
+  for (let i = 1; i <= 12; i++) ins.run(-i, `2025-${String(i).padStart(2, '0')}-06`, `2025-${String(i).padStart(2, '0')}-08`);
+  const sug = suggestFromHistory(db, 600, TODAY);
+  assert.equal(sug.enough, true);
+  assert.equal(sug.cleaningExcluded, true);
+  assert.equal(sug.base, 200, 'cleaning fee subtracted from per-night average');
+
+  const db2 = setup({ minStay: 2, gapPct: -15 });
+  saveEvent(db2, { name: 'Holiday 3-night', start_date: '2026-11-25', end_date: '2026-11-28', pct: 30, min_stay: 3 });
+  upsertBookings(db2, [
+    { id: 1, propertyId: 500, roomId: 600, status: 'confirmed', arrival: '2026-11-24', departure: '2026-11-26' },
+    { id: 2, propertyId: 500, roomId: 600, status: 'confirmed', arrival: '2026-11-28', departure: '2026-11-30' },
+  ]);
+  const rec = recommend(db2, 600, { start: '2026-11-24', days: 7, today: TODAY });
+  const gap1 = night(rec, '2026-11-26'), gap2 = night(rec, '2026-11-27');
+  assert.equal(gap1.gap, 2); assert.equal(gap2.gap, 2);
+  assert.equal(gap1.minStay, 2); assert.equal(gap2.minStay, 2);
+
+  const cal = new FakeCal();
+  const origPost = cal.post.bind(cal);
+  cal.post = async (path, body) => {
+    const stripped = body.map(x => ({ ...x, calendar: x.calendar.map(({ minStay, ...rest }) => rest) }));
+    return origPost(path, stripped);
+  };
+  await syncCalendar(db2, cal, TODAY, d(20));
+  const res = await applyNightly(db2, cal, 600, [{ date: d(5), price: 215, minStay: 3 }], { today: TODAY });
+  assert.ok(res.warnings.some(w => /different minimum stay/i.test(w)), 'warns when Beds24 ignores minStay');
+});

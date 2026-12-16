@@ -507,3 +507,40 @@ test('back-to-back stays on turnover day: the departing code ends at checkout, t
   assert.equal(next.removed, 2);
   assert.deepEqual([...seam.managed.values()].map(c => c.code), ['2580', '2580']);
 });
+
+test('missing or unprogrammed second lock never reads ok, door_error surfaces even with stale runs, and told freezes at T-2d or after code automation sent', async () => {
+  const { db, seam, beds24 } = await setup();
+  book(db, { id: 1, arrival: day(1), departure: day(3), phone: '3075554242' });
+  await reconcileDoorCodes(db, seam, beds24);
+  for (const c of seam.managed.values()) c.status = 'set';
+  await reconcileDoorCodes(db, seam, beds24);
+  assert.equal(doorCodesFor(db, [1])[1].ok, true);
+
+  // If the second lock disappears from Seam (missing = 1), ok must be false and doorAlerts must flag it.
+  seam.devs = seam.devs.filter(d => d.device_id !== 'back');
+  await refreshLocks(db, seam);
+  assert.ok(Date.parse(db.prepare("SELECT value FROM settings WHERE key = 'locks_refreshed_at'").get()?.value) > 0);
+  const info = doorCodesFor(db, [1])[1];
+  assert.equal(info.ok, false);
+  assert.ok(info.perLock.some(l => l.lock === 'Back Door' && l.state === 'error' && /not listed by Seam/i.test(l.label)));
+  assert.ok(doorAlerts(db).some(a => a.id === 1 && /not listed by Seam/i.test(a.problem)));
+
+  // If Seam is failing (door_error set) and door_last_run is stale, a newly synced arriving stay must NOT be hidden.
+  const { db: db2 } = await setup();
+  book(db2, { id: 9, arrival: day(1), departure: day(3), phone: '3075551111' });
+  db2.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('door_last_run', ?), ('door_error', 'Seam 503')").run(new Date(Date.now() - 2 * 3600e3).toISOString());
+  const alerts = doorAlerts(db2);
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].urgent, true);
+  assert.match(alerts[0].problem, /Seam 503/);
+
+  // Told safeguard: at T-2d (even with beds24Field = 0) or when an automation already sent the code, a clashing owner code must NOT silently swap the guest's code.
+  const { db: db3, seam: seam3, beds24: b3 } = await setup();
+  saveDoorSettings(db3, { beds24Field: 0 });
+  book(db3, { id: 10, arrival: day(2), departure: day(4), phone: '3075552468' });
+  await reconcileDoorCodes(db3, seam3, b3);
+  seam3.unmanaged.push({ access_code_id: 'u-clash', device_id: 'front', name: 'Vendor', code: '2468', is_managed: false, status: 'set' });
+  const r3 = await reconcileDoorCodes(db3, seam3, b3);
+  assert.equal(doorCodesFor(db3, [10])[10].code, '2468', 'T-2d guest keeps original code even when beds24Field is off');
+  assert.match(r3.problems[0].message, /clashes with "Vendor"/);
+});

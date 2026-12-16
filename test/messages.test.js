@@ -198,3 +198,15 @@ test('the inbox "current/upcoming" filter uses the local date, not UTC', async (
   db.prepare('UPDATE bookings SET departure = ? WHERE id = 11').run(day(-2));
   assert.ok(!conversations(db, { filter: 'upcoming', now }).some(c => c.booking_id === 11));
 });
+
+test('Direct and Other threads include guest contact details while OTA threads hide them', async () => {
+  const { db } = setup();
+  db.prepare(`INSERT INTO bookings(id,property_id,room_id,status,channel,arrival,departure,nights,guest_name,email,phone,source)
+    VALUES(20,500,600,'confirmed','Direct',?,?,2,'Dee Direct','dee@example.com','+1 307 555 0199','beds24')`).run(day(2), day(4));
+  const direct = thread(db, 20);
+  assert.equal(direct.booking.email, 'dee@example.com');
+  assert.equal(direct.booking.phone, '+1 307 555 0199');
+  const ota = thread(db, 10);
+  assert.equal(ota.booking.email, undefined);
+  assert.equal(ota.booking.phone, undefined);
+});

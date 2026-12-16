@@ -127,18 +127,22 @@ test('pricing review sends settings, events and the nights to review', async t =
   const f = await withFake(t);
   const db = setup();
   await saveKey(db, KEY);
+  const today = localToday('America/Denver');
+  const stayStart = addDays(today, 4), stayEnd = addDays(today, 6);
+  const evStart = addDays(today, 11), evEnd = addDays(today, 12);
+  db.prepare('UPDATE bookings SET arrival = ?, departure = ? WHERE id = 1').run(stayStart, stayEnd);
   await assert.rejects(reviewPricing(db, 10), /Set a base price/);
   savePricingSettings(db, 10, { base: 180 });
-  db.exec("INSERT INTO pricing_events(name,start_date,end_date,pct,min_stay,source) VALUES('UW vs Boise State','2026-10-23','2026-10-24',40,2,'schedule')");
+  db.prepare("INSERT INTO pricing_events(name,start_date,end_date,pct,min_stay,source) VALUES('UW vs Boise State',?,?,40,2,'schedule')").run(evStart, evEnd);
   await reviewPricing(db, 10);
   const content = messagesCalls(f)[0].body.messages[0].content;
   assert.match(content, /"base":180/);
   assert.match(content, /UW vs Boise State \(\+40%, min stay 2\)/);
-  assert.match(content, /2026-10-16 Fri booked \(Airbnb\)/);
+  assert.match(content, new RegExp(`${stayStart} \\w+ booked \\(Airbnb\\)`));
   assert.match(content, /Review the next 90 days/);
   assert.ok(!content.includes('"auto"'), 'auto-pricing internals are left out');
-  await reviewPricing(db, 10, { date: '2026-10-23' });
-  assert.match(messagesCalls(f)[1].body.messages[0].content, /Explain the price for 2026-10-23/);
+  await reviewPricing(db, 10, { date: evStart });
+  assert.match(messagesCalls(f)[1].body.messages[0].content, new RegExp(`Explain the price for ${evStart}`));
 });
 
 test('questions about the numbers run a tool loop over the local data', async t => {
@@ -221,14 +225,14 @@ test('draft prompts carry only the property details the host hands out, and acce
   const db = setup();
   await saveKey(db, KEY);
   const today = localToday('America/Denver');
-  setSetting(db, 'vars_1', JSON.stringify({ wifi_password: 'cowboys2026', alarm_code: '7781' }));
-  saveReply(db, { title: 'Wi-Fi', body: 'The Wi-Fi password is {wifi_password}.' });   // alarm_code is in no template
+  setSetting(db, 'vars_1', JSON.stringify({ parking: 'Two spots in the driveway', wifi_password: 'cowboys2026', alarm_code: '7781' }));
+  saveReply(db, { title: 'Wi-Fi', body: 'Parking: {parking}. The Wi-Fi password is {wifi_password}.' });   // alarm_code is in no template
   db.prepare('UPDATE bookings SET arrival = ?, departure = ? WHERE id = 1').run(addDays(today, 60), addDays(today, 62));
   db.prepare("INSERT INTO messages(id,booking_id,source,body,time,read) VALUES(3,1,'internalNote','Left the place a mess last time','2026-10-10T16:00:00Z',1)").run();
   await draftReply(db, 1);
   const far = messagesCalls(f)[0].body.messages[0].content;
-  assert.ok(far.includes('wifi password: cowboys2026'));
-  for (const s of ['7781', 'alarm', 'Door code']) assert.ok(!far.includes(s), `two months out, the prompt leaves out ${s}`);
+  assert.ok(far.includes('parking: Two spots in the driveway'), 'non-sensitive used var is included far out');
+  for (const s of ['7781', 'alarm', 'Door code', 'cowboys2026']) assert.ok(!far.includes(s), `two months out, the prompt leaves out ${s}`);
   assert.match(far, /<host_notes>\n[^]*never quote[^]*Left the place a mess last time[^]*<\/host_notes>/);
   assert.ok(!/<conversation>[^]*mess last time/.test(far), 'private notes are not part of the conversation');
   db.prepare('UPDATE bookings SET arrival = ?, departure = ? WHERE id = 1').run(addDays(today, 2), addDays(today, 4));
@@ -236,6 +240,41 @@ test('draft prompts carry only the property details the host hands out, and acce
   const soon = messagesCalls(f)[1].body.messages[0].content;
   assert.ok(soon.includes('Door code: 0142') && soon.includes('wifi password: cowboys2026'), 'two days out: door code and Wi-Fi');
   assert.ok(!soon.includes('7781'), 'still no alarm code');
+});
+
+test('draft prompts withhold access details for past stays and un-checked-in Direct stays', async t => {
+  const f = await withFake(t);
+  const db = setup();
+  await saveKey(db, KEY);
+  const { saveGuide, saveCheckin } = await import('../server/guide.js');
+  const today = localToday('America/Denver');
+  setSetting(db, 'app_origin', 'https://str.example.app');
+  setSetting(db, 'vars_1', JSON.stringify({ wifi_password: 'cowboys2026', garage_code: '9988' }));
+  saveReply(db, { title: 'Access', body: 'Wi-Fi {wifi_password}, garage {garage_code}' });
+  cacheListing(db, { id: 1, propertyText: { directions: 'Turn left at the red barn' }, rooms: [] });
+
+  // Past stay: departure was yesterday — must NOT get door code, Wi-Fi, garage code, or directions.
+  db.prepare('UPDATE bookings SET arrival = ?, departure = ? WHERE id = 1').run(addDays(today, -3), addDays(today, -1));
+  await draftReply(db, 1);
+  const past = messagesCalls(f)[0].body.messages[0].content;
+  for (const s of ['0142', 'cowboys2026', '9988', 'red barn']) assert.ok(!past.includes(s), `past stay withholds ${s}`);
+
+  // Direct stay arriving tomorrow with requireDirect enabled: access withheld until check-in is signed, guidebook link shared.
+  saveGuide(db, 1, { requireDirect: true });
+  db.prepare(`INSERT INTO bookings(id,property_id,room_id,status,channel,arrival,departure,nights,guest_name,adults,children,price,source)
+    VALUES(4,1,10,'confirmed','Direct',?,?,2,'Dee Direct',2,0,400,'beds24')`).run(addDays(today, 1), addDays(today, 3));
+  db.prepare("INSERT INTO door_codes(booking_id,code) VALUES(4,'7788')").run();
+  await draftReply(db, 4);
+  const beforeCheckin = messagesCalls(f)[1].body.messages[0].content;
+  for (const s of ['7788', 'cowboys2026', '9988', 'red barn']) assert.ok(!beforeCheckin.includes(s), `un-checked-in Direct stay withholds ${s}`);
+  assert.match(beforeCheckin, /Guidebook link: https:\/\/str\.example\.app\/guide\/4-.*complete online check-in/);
+
+  // Once signed, access details are included.
+  const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  saveCheckin(db, 4, { name: 'Dee Direct', agree: true, idDataUrl: PNG });
+  await draftReply(db, 4);
+  const afterCheckin = messagesCalls(f)[2].body.messages[0].content;
+  for (const s of ['7788', 'cowboys2026', '9988', 'red barn']) assert.ok(afterCheckin.includes(s), `checked-in Direct stay includes ${s}`);
 });
 
 test('the scout gets a long timeout and no retry; a timed-out request is sent once and recorded as unknown spend', async t => {

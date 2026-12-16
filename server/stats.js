@@ -74,7 +74,7 @@ export function calendar(db, start, days, propertyId = null) {
   const end = addDays(start, days);
   const rooms = db.prepare(
     `SELECT r.id, r.name, r.property_id, p.name property_name FROM rooms r JOIN properties p ON p.id=r.property_id
-     ${propertyId ? 'WHERE r.property_id = ?' : ''} ORDER BY p.name, r.name`).all(...(propertyId ? [propertyId] : []));
+     WHERE r.qty > 0 ${propertyId ? 'AND r.property_id = ?' : ''} ORDER BY p.name, r.name`).all(...(propertyId ? [propertyId] : []));
   const ids = rooms.map(r => r.id);
   if (!ids.length) return { start, days, end, rooms, bookings: [], nights: [] };
   const inRooms = `room_id IN (${ids.map(() => '?').join(',')})`;

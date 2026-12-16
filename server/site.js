@@ -30,6 +30,8 @@ Liability: Use of the home and its amenities is at your own risk to the extent p
 function all(db) { try { return JSON.parse(getSetting(db, 'site') || '{}'); } catch { return {}; } }
 const cachedListing = (db, pid) => { try { return JSON.parse(getSetting(db, `listing_cache_${pid}`) || 'null'); } catch { return null; } };
 
+const REQUIRED_TEXT = new Set(['title', 'slug', 'bookingUrl']);
+
 /** The site settings for a property, with blanks filled from the listing text read from Beds24. */
 export function siteSettings(db, pid) {
   const p = db.prepare('SELECT * FROM properties WHERE id = ?').get(pid);
@@ -44,13 +46,22 @@ export function siteSettings(db, pid) {
     contactEmail: '', contactPhone: '', maxGuests: Number(room.maxPeople) || 6, cleaningFee: Number(room.cleaningFee) || 0,
     agreement: AGREEMENT_TEMPLATE,
   };
-  return { ...defaults, ...Object.fromEntries(Object.entries(saved).filter(([, v]) => v !== '' && v != null)), enabled: !!saved.enabled, domain: saved.domain || '',
+  // Required fields (title, slug, bookingUrl) fall back to defaults when blank; optional fields keep explicit empty strings
+  // so the owner can clear perk, houseRules, intro or agreement (passing null resets a field back to the listing default).
+  const kept = Object.fromEntries(Object.entries(saved).filter(([k, v]) => v != null && (v !== '' || !REQUIRED_TEXT.has(k))));
+  return { ...defaults, ...kept, enabled: !!saved.enabled, domain: saved.domain || '',
     propertyId: pid, propertyName: p.name, city: p.city || '', listingCached: !!L };
 }
 
 export function saveSite(db, pid, input = {}) {
   const cur = siteSettings(db, pid), out = { ...(all(db)[pid] || {}) };
-  const text = (k, max) => { if (k in input) { const v = String(input[k] ?? '').replace(/\r\n/g, '\n'); if (v.length > max) throw err(`${k} is too long (${max} characters at most).`); out[k] = v.trim(); } };
+  const text = (k, max) => {
+    if (!(k in input)) return;
+    if (input[k] === null) { delete out[k]; return; }
+    const v = String(input[k] ?? '').replace(/\r\n/g, '\n');
+    if (v.length > max) throw err(`${k} is too long (${max} characters at most).`);
+    out[k] = v.trim();
+  };
   for (const [k, max] of [['title', 120], ['intro', 10000], ['highlights', 3000], ['houseRules', 5000], ['neighbourhood', 5000], ['cancellation', 5000],
     ['perk', 200], ['contactEmail', 200], ['contactPhone', 40], ['agreement', 20000]]) text(k, max);
   if ('slug' in input) {
@@ -77,6 +88,13 @@ export function saveSite(db, pid, input = {}) {
   return { ...cur, ...siteSettings(db, pid) };
 }
 
+/** True when `host` (or URL) matches any property's configured direct-booking custom domain. */
+export function isSiteDomain(db, host) {
+  const h = String(host || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '').replace(/:\d+$/, '');
+  if (!h) return false;
+  return Object.values(all(db)).some(s => s?.domain && s.domain.toLowerCase() === h);
+}
+
 /** Which property a public request is for: by path slug, or by the custom domain the request came in on. */
 export function siteFor(db, { slug, host }) {
   for (const { id } of db.prepare('SELECT id FROM properties WHERE id > 0').all()) {
@@ -84,6 +102,16 @@ export function siteFor(db, { slug, host }) {
     if ((slug && settings.slug === slug) || (host && settings.domain && settings.domain === host.toLowerCase().replace(/:\d+$/, ''))) return settings;
   }
   return null;
+}
+
+/** Verify uploaded bytes actually match the declared image/PDF magic header. */
+export function matchesFileMagic(buf, mime) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return false;
+  if (mime === 'image/jpeg') return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  if (mime === 'image/png') return buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a;
+  if (mime === 'image/webp') return buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP';
+  if (mime === 'application/pdf') return buf.length >= 5 && buf.subarray(0, 5).toString('ascii') === '%PDF-';
+  return false;
 }
 
 // ---------- Photos ----------
@@ -99,6 +127,7 @@ export function addPhoto(db, pid, { dataUrl, url, caption = '' }) {
     if (!m) throw err('Upload a JPEG, PNG or WebP image.');
     data = Buffer.from(m[2], 'base64');
     if (data.length > 4e6) throw err('That image is too large (4 MB at most).');
+    if (!matchesFileMagic(data, m[1])) throw err('Upload a valid JPEG, PNG or WebP image.');
     mime = m[1];
   } else if (!/^https:\/\/\S+$/.test(url || '')) throw err('No image.');
   const r = db.prepare('INSERT INTO site_photos(property_id, sort, caption, mime, data, url, created_at) VALUES(?,?,?,?,?,?,?)')
@@ -308,8 +337,8 @@ ${s.contactEmail || s.contactPhone ? `<div class="sub" style="margin-top:10px">Q
     go.href = u.toString(); go.setAttribute('aria-disabled', 'false');
   }
   ['ci', 'co', 'ad', 'ch'].forEach(id => $(id).addEventListener('change', () => { sel = { ci: $('ci').value || null, co: $('co').value || null }; draw(); update(); }));
-  $('prev').onclick = () => { const d = new Date((month || nights[0].date.slice(0, 7) + '-01') + 'T00:00:00Z'); d.setUTCMonth(d.getUTCMonth() - 1); const m = d.toISOString().slice(0, 10); if (m >= nights[0].date.slice(0, 7) + '-01') { month = m; draw(); } };
-  $('next').onclick = () => { const d = new Date((month || nights[0].date.slice(0, 7) + '-01') + 'T00:00:00Z'); d.setUTCMonth(d.getUTCMonth() + 1); month = d.toISOString().slice(0, 10); draw(); };
+  $('prev').onclick = () => { if (!nights.length) return; const d = new Date((month || nights[0].date.slice(0, 7) + '-01') + 'T00:00:00Z'); d.setUTCMonth(d.getUTCMonth() - 1); const m = d.toISOString().slice(0, 10); if (m >= nights[0].date.slice(0, 7) + '-01') { month = m; draw(); } };
+  $('next').onclick = () => { if (!nights.length) return; const d = new Date((month || nights[0].date.slice(0, 7) + '-01') + 'T00:00:00Z'); d.setUTCMonth(d.getUTCMonth() + 1); const m = d.toISOString().slice(0, 10); if (m <= nights[nights.length - 1].date.slice(0, 7) + '-01') { month = m; draw(); } };
   document.querySelectorAll('.gallery img').forEach(im => im.onclick = () => { const z = $('zoom'); z.querySelector('img').src = im.src; z.showModal(); });
   $('zoom').onclick = () => $('zoom').close();
   fetch(D.base + '/availability.json').then(r => r.json()).then(j => {
@@ -320,12 +349,13 @@ ${s.contactEmail || s.contactPhone ? `<div class="sub" style="margin-top:10px">Q
 </script></body></html>`;
 }
 
-export function renderTerms(db, s, { base }) {
+export function renderTerms(db, s, { base, showBack = s.enabled }) {
   const ds = doorSettings(db);
   const t = v => { const [h, m] = v.split(':').map(Number); return `${h % 12 || 12}${m ? ':' + String(m).padStart(2, '0') : ''} ${h < 12 ? 'AM' : 'PM'}`; };
   const text = s.agreement.replaceAll('{check_in_time}', t(ds.checkin)).replaceAll('{check_out_time}', t(ds.checkout)).replaceAll('{property_name}', s.title);
+  const head = showBack ? `<p><a href="${base}">← ${esc(s.title)}</a></p>` : `<p><b>${esc(s.title)}</b></p>`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Rental agreement · ${esc(s.title)}</title>
 <style>body{margin:0;font:16px/1.6 system-ui,sans-serif;color:#1b1f24}main{max-width:760px;margin:0 auto;padding:24px 16px 60px}a{color:#2563eb}
 @media (prefers-color-scheme: dark){body{background:#0f1216;color:#e8eaee}}</style></head>
-<body><main><p><a href="${base}">← ${esc(s.title)}</a></p><h1>Rental agreement</h1>${paras(text)}</main></body></html>`;
+<body><main>${head}<h1>Rental agreement</h1>${paras(text)}</main></body></html>`;
 }

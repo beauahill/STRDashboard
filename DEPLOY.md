@@ -31,13 +31,23 @@ Service → **Settings → Networking → Generate Domain**. If it asks for a po
 **Deploy Logs** line `STR Dashboard on http://localhost:XXXX`.
 
 You'll get something like `https://strdashboard-production.up.railway.app`. That's the app's address.
-(You can attach your own domain later on the same screen.)
+If you later attach a custom domain for your public direct-booking site (e.g. `book.yourdomain.com`), keep the
+Railway address for the owner dashboard (custom booking-site domains only serve the public site and guest
+guidebooks, never the dashboard or `/api/*`) and optionally set `APP_ORIGIN` in **Variables** to your
+dashboard URL so notification tap links always open the dashboard.
 
-## 5. Deploy from `main`
+## 5. Deploy from `main` & verify Railway service settings
 
 Service → **Settings → Source → Branch** → choose **`main`**. Railway redeploys automatically on every
 change to `main`. New features are prepared on a separate branch and reach `main` (and your live app) only
 when you merge their pull request on GitHub, so nothing goes live until you choose.
+
+> **Important (Railway `railway.json` retirement on January 1, 2027):** Railway is retiring file-based
+> `railway.json` config. Keep `railway.json` in the repo until you migrate, and verify these settings directly
+> in **Service → Settings** (or run `railway config migrate` and clear **Config File Path**):
+> - **Build → Builder**: `Dockerfile`
+> - **Deploy → Healthcheck Path**: `/healthz` (timeout `60` seconds)
+> - **Deploy → Restart Policy**: `On Failure` (max `5` retries)
 
 ## 6. Connect Beds24
 
@@ -151,5 +161,6 @@ toward the same monthly limit.
 - **Signed in on a phone or laptop you no longer have**: signing out there would be enough (it revokes that
   session), but from any device you're still signed in on, Settings → **Sign out everywhere** signs out every
   device at once.
-- **Backups**: check the volume's **Backups** tab. Bookings and properties can always be re-synced from
-  Beds24, so the main thing to protect is anything you enter only in this app.
+- **Backups**: enable scheduled snapshots on the volume's **Backups** tab and verify you can view/restore a
+  snapshot before going live. Bookings and properties can always be re-synced from Beds24, so backups mainly
+  protect your expenses, receipts, automations, direct-site photos, guidebook content, and pricing events.

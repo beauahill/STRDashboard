@@ -411,3 +411,24 @@ test('freeze protection tries again ten minutes after a failed call, and says so
     ['climate.set_temperature', { entity_id: 'climate.living_room', temperature: 50 }]]);
   assert.deepEqual({ ...db.prepare("SELECT ok, notify FROM ha_actions WHERE kind = 'freeze' ORDER BY id").all().at(-1) }, { ok: 1, notify: 1 });
 });
+
+test('climate log formats check-in date in property timezone (not UTC) and freezeProtect clamps target to thermostat min/max', async () => {
+  const ha = fakeHA();
+  // Booking arriving Oct 14 at 19:00 MDT = Oct 15 01:00 UTC -> pre-heating log must say Oct 14, not Oct 15.
+  const { db } = await connected(ha);
+  setSetting(db, 'door_checkin', '19:00');
+  saveHASettings(db, { climate: { propertyId: 1, enabled: true, thermostats: ['climate.living_room'], preconditionHours: 2 } });
+  const preheat = T('2026-10-14T23:30:00Z');   // 5:30 PM MDT on Oct 14 (1.5h before 7 PM check-in)
+  await poll(db, ha, preheat);
+  const log = db.prepare("SELECT detail FROM ha_actions WHERE kind = 'climate' ORDER BY id DESC LIMIT 1").get();
+  assert.match(log.detail, /Oct 14/, 'check-in date formatted in Mountain time, not UTC');
+
+  // Freeze protection clamps target to thermostat min_temp (e.g. min_temp 52 when freezeFloor is 50).
+  const ha2 = fakeHA();
+  ha2.set('climate.living_room', 'off', { current_temperature: 48, min_temp: 52, max_temp: 85 });
+  const { db: db2 } = await connected(ha2);
+  saveHASettings(db2, { climate: { propertyId: 1, enabled: true, thermostats: ['climate.living_room'], freezeFloor: 50, offMode: 'leave' } });
+  await poll(db2, ha2, NOW);
+  const setTemp = ha2.calls.find(c => c[0] === 'climate.set_temperature');
+  assert.equal(setTemp[1].temperature, 52, 'clamped up to thermostat min_temp');
+});

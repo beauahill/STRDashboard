@@ -126,7 +126,11 @@ export function byWeekday(db, from, to, propertyId = null) {
 
 /** Cancellations among bookings that were due to arrive in [from, to). */
 export function cancellations(db, from, to, propertyId = null) {
-  const all = stays(db, from, to, propertyId, "status IN ('confirmed','new','cancelled')");
+  // Beds24 also marks expired inquiries and declined requests as 'cancelled'; don't inflate cancellations with them.
+  const nonStaySnap = db.prepare("SELECT 1 FROM booking_snapshots WHERE booking_id = ? AND status IN ('inquiry','request')");
+  const wasDemand = db.prepare('SELECT 1 FROM demand_signals WHERE booking_id = ?');
+  const all = stays(db, from, to, propertyId, "status IN ('confirmed','new','cancelled')")
+    .filter(b => b.status !== 'cancelled' || b.confirmed_at || (!nonStaySnap.get(b.id) && !wasDemand.get(b.id)));
   const cancelled = all.filter(b => b.status === 'cancelled');
   const notice = cancelled.filter(b => b.cancelled_at).map(b => diffDays(b.cancelled_at.slice(0, 10), b.arrival));
   const byChannel = {};

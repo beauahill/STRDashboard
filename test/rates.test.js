@@ -4,8 +4,9 @@ import { openDb } from '../server/db.js';
 import { Beds24Client } from '../server/beds24.js';
 import { upsertProperties, upsertBookings, normalizeChannel, syncBeds24 } from '../server/sync.js';
 import { syncCalendar, readDays, planChanges, toCalendarRanges, applyChanges, recentChanges } from '../server/rates.js';
+import { localToday } from '../server/doors.js';
 
-const TODAY = new Date().toISOString().slice(0, 10);
+const TODAY = localToday('America/Denver');
 const day = n => new Date(Date.parse(TODAY) + n * 86400000).toISOString().slice(0, 10);
 
 /** In-memory stand-in for the Beds24 calendar API (inclusive from/to ranges, like the real one). */
@@ -15,7 +16,7 @@ class FakeCalendar {
   get(roomId, date) { return this.days.get(`${roomId}|${date}`); }
   async getAll(path, q) {
     assert.equal(path, '/inventory/rooms/calendar');
-    for (const f of ['includePrices', 'includeMinStay', 'includeNumAvail', 'includeOverride']) assert.equal(q[f], true);
+    for (const f of ['includePrices', 'includeMinStay', 'includeNumAvail', 'includeOverride', 'includeOverrides']) assert.equal(q[f], true);
     return q.roomId.map(roomId => {
       const calendar = [];
       for (let d = q.startDate; d <= q.endDate; d = new Date(Date.parse(d) + 86400000).toISOString().slice(0, 10)) {
@@ -82,6 +83,8 @@ test('planChanges validates input', async () => {
   bad({ from: day(-1) }, /Past dates/);
   bad({ to: day(0) }, /before the start/);
   bad({ from: 'tomorrow' }, /start and end date/);
+  bad({ from: '2026-99-99' }, /start and end date/);
+  bad({ to: '2026-02-30' }, /start and end date/);
   bad({ to: day(600) }, /500 nights/);
   bad({ price: 0 }, /between \$1/);
   bad({ price: 'abc' }, /between \$1/);

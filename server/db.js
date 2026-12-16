@@ -151,6 +151,7 @@ const ADDED_COLUMNS = [
   ['bookings', 'confirmed_at', 'TEXT'],                       // when this app saw a request/inquiry become a stay
   ['booking_snapshots', 'status', 'TEXT'],                    // last status seen, to notice a request being accepted
   ['locks', 'missing', 'INTEGER DEFAULT 0'],                  // 1 while Seam stops listing the lock (assignment kept)
+  ['bookings', 'cleaning_fee', 'REAL'],                       // cleaning fee when reported separately (e.g. Guesty import)
 ];
 
 export function openDb(path = ':memory:') {

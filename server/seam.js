@@ -34,6 +34,6 @@ export class SeamClient {
   deleteCode(accessCodeId) { return this.call('/access_codes/delete', { access_code_id: accessCodeId }); }
   convertToManaged(accessCodeId) { return this.call('/access_codes/unmanaged/convert_to_managed', { access_code_id: accessCodeId }); }
   async connectWebview() {
-    return (await this.call('/connect_webviews/create', { accepted_providers: ['yale'] })).connect_webview;
+    return (await this.call('/connect_webviews/create', { accepted_capabilities: ['lock'] })).connect_webview;
   }
 }

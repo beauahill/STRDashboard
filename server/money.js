@@ -4,6 +4,7 @@
 import { getSetting, setSetting } from './db.js';
 import { addDays, diffDays } from './sync.js';
 import { doorSettings, localToday } from './doors.js';
+import { matchesFileMagic } from './site.js';
 
 const err = (msg, status = 400) => Object.assign(new Error(msg), { status });
 const r2 = v => Math.round(v * 100) / 100;
@@ -14,6 +15,9 @@ export const CATEGORIES = ['Cleaning', 'Supplies', 'Repairs & maintenance', 'Uti
 export const CHANNELS = ['Airbnb', 'VRBO', 'Booking.com', 'Direct', 'Other'];
 export const MONEY_DEFAULTS = {
   cleaningPerStay: null,                       // estimated cleaning cost per checkout, if cleanings aren't entered as expenses
+  taxIncluded: false,                          // true if Beds24 booking totals already include lodging/sales tax
+  directFeePct: null,                          // optional Stripe/card % fee for Direct bookings without reported commission
+  directFeeFixed: null,                        // optional fixed Stripe/card fee per Direct booking (e.g. 0.30)
   remits: { Airbnb: true, VRBO: true, 'Booking.com': false, Direct: false, Other: false },   // channel collects and pays the tax
   taxes: [],                                   // [{ name, pct }], e.g. sales tax and lodging tax
 };
@@ -30,6 +34,17 @@ export function saveMoneySettings(db, input = {}) {
     const v = input.cleaningPerStay === '' || input.cleaningPerStay == null ? null : Number(input.cleaningPerStay);
     if (v != null && !(Number.isFinite(v) && v >= 0 && v <= 5000)) throw err('Cleaning cost per stay must be between $0 and $5,000.');
     s.cleaningPerStay = v;
+  }
+  if ('taxIncluded' in input) s.taxIncluded = !!input.taxIncluded;
+  if ('directFeePct' in input) {
+    const v = input.directFeePct === '' || input.directFeePct == null ? null : Number(input.directFeePct);
+    if (v != null && !(Number.isFinite(v) && v >= 0 && v <= 20)) throw err('Direct processing fee (%) must be between 0 and 20.');
+    s.directFeePct = v;
+  }
+  if ('directFeeFixed' in input) {
+    const v = input.directFeeFixed === '' || input.directFeeFixed == null ? null : Number(input.directFeeFixed);
+    if (v != null && !(Number.isFinite(v) && v >= 0 && v <= 50)) throw err('Direct fixed fee ($) must be between $0 and $50.');
+    s.directFeeFixed = v;
   }
   if (input.remits) for (const c of CHANNELS) if (c in input.remits) s.remits[c] = !!input.remits[c];
   if ('taxes' in input) {
@@ -64,6 +79,7 @@ export function saveExpense(db, x = {}) {
     if (!m) throw err('Receipts can be a photo or a PDF.');
     const data = Buffer.from(m[2], 'base64');
     if (data.length > 5e6) throw err('That receipt is too large (5 MB at most).');
+    if (!matchesFileMagic(data, m[1])) throw err('Receipts must be a valid JPEG, PNG, WebP or PDF file.');
     receipt = { mime: m[1], data };
   }
   if (x.id) {
@@ -107,8 +123,24 @@ function expensesByMonth(db, year, propertyId) {
 }
 
 // ---------- Income ----------
-/** Commission for a booking: Beds24's figure, or (for imported history) total minus payout. */
-const commissionOf = b => b.commission != null ? b.commission : b.payout != null ? Math.max(0, b.price - b.payout) : 0;
+/** Commission/processing fee for a booking: Beds24's figure, Guesty total minus payout, or configured Direct card fee. */
+function commissionOf(b, s = null) {
+  if (b.commission != null) return b.commission;
+  if (b.payout != null) return Math.max(0, b.price - b.payout);
+  if (b.channel === 'Direct' && s && (s.directFeePct || s.directFeeFixed)) {
+    return r2(b.price * ((s.directFeePct || 0) / 100) + (s.directFeeFixed || 0));
+  }
+  return 0;
+}
+
+/** Pre-tax stay revenue: when Beds24 totals include tax, strip reported tax (or back out configured rate for owner-remitted channels). */
+function preTaxPrice(b, s, rate) {
+  if (!s?.taxIncluded) return b.price;
+  if (b.tax > 0 && b.price > b.tax) return b.price - b.tax;
+  const remitted = s.remits[b.channel] ?? s.remits.Other;
+  if (!remitted && rate > 0) return b.price / (1 + rate);
+  return b.price;
+}
 
 // departure >= from: a stay checking out on Jan 1 has no nights in the new year but its cleaning belongs there.
 function stays(db, from, to, propertyId) {
@@ -117,13 +149,15 @@ function stays(db, from, to, propertyId) {
 }
 
 /** Income, channel fees and taxes per month of a year, spread over the nights of each stay. */
-function incomeByMonth(db, year, propertyId) {
+function incomeByMonth(db, year, propertyId, s = MONEY_DEFAULTS) {
   const from = `${year}-01-01`, to = `${year + 1}-01-01`;
   const rows = Object.fromEntries(['gross', 'fees', 'tax', 'nights', 'checkouts'].map(k => [k, Object.fromEntries(MONTHS.map(m => [m, 0]))]));
   const byChannel = {};
+  const rate = (s.taxes || []).reduce((a, t) => a + t.pct, 0) / 100;
   for (const b of stays(db, from, to, propertyId)) {
     const n = b.nights || diffDays(b.arrival, b.departure) || 1;
-    const per = { gross: b.price / n, fees: commissionOf(b) / n, tax: (b.tax || 0) / n };
+    const grossPrice = preTaxPrice(b, s, rate);
+    const per = { gross: grossPrice / n, fees: commissionOf(b, s) / n, tax: (b.tax || 0) / n };
     for (let d = b.arrival > from ? b.arrival : from; d < b.departure && d < to; d = addDays(d, 1)) {
       const m = d.slice(5, 7);
       rows.gross[m] += per.gross; rows.fees[m] += per.fees; rows.tax[m] += per.tax; rows.nights[m]++;
@@ -140,7 +174,7 @@ export function pnl(db, year, { propertyId = null, today = new Date().toISOStrin
   year = Number(year);
   if (!Number.isInteger(year) || year < 2000 || year > 2100) throw err('Choose a year.');
   const s = moneySettings(db);
-  const inc = incomeByMonth(db, year, propertyId);
+  const inc = incomeByMonth(db, year, propertyId, s);
   const exp = expensesByMonth(db, year, propertyId);
   if (s.cleaningPerStay) {
     const cat = 'Cleaning (estimated per stay)';
@@ -167,15 +201,18 @@ export function pnl(db, year, { propertyId = null, today = new Date().toISOStrin
 // ---------- Payouts ----------
 /** Stays that checked out in the last `days` days: what should have been paid out, and what the owner marked as received. */
 export function payouts(db, today, { propertyId = null, days = 90 } = {}) {
+  const s = moneySettings(db);
   return db.prepare(`SELECT b.id, b.guest_name, b.channel, b.arrival, b.departure, b.price, b.commission, b.payout, b.source, r.amount received, r.received_on, r.note
       FROM bookings b LEFT JOIN payouts_received r ON r.booking_id = b.id
       WHERE b.status IN ('confirmed','new') AND b.departure <= ? AND b.departure >= ? ${propertyId ? 'AND b.property_id = ?' : ''} ORDER BY b.departure DESC`)
     .all(today, addDays(today, -days), ...(propertyId ? [propertyId] : []))
     .map(b => {
-      const expected = r2(b.payout != null ? b.payout : b.price - commissionOf(b));
+      const fees = commissionOf(b, s);
+      const expected = r2(b.payout != null ? b.payout : b.price - fees);
       const diff = b.received != null ? r2(b.received - expected) : null;
-      return { id: b.id, guest: b.guest_name, channel: b.channel, arrival: b.arrival, departure: b.departure, gross: r2(b.price), fees: r2(commissionOf(b)),
-        expected, feesKnown: b.commission != null || b.payout != null, received: b.received, receivedOn: b.received_on, note: b.note || '',
+      const feesKnown = b.commission != null || b.payout != null || (b.channel === 'Direct' && !!(s.directFeePct || s.directFeeFixed));
+      return { id: b.id, guest: b.guest_name, channel: b.channel, arrival: b.arrival, departure: b.departure, gross: r2(b.price), fees: r2(fees),
+        expected, feesKnown, received: b.received, receivedOn: b.received_on, note: b.note || '',
         status: b.received == null ? 'waiting' : Math.abs(diff) < 1 ? 'ok' : diff < 0 ? 'short' : 'over', diff };
     });
 }
@@ -200,7 +237,7 @@ export function markPayout(db, bookingId, { amount, receivedOn, note } = {}) {
 export function taxReport(db, year, { propertyId = null } = {}) {
   year = Number(year);
   const s = moneySettings(db);
-  const inc = incomeByMonth(db, year, propertyId);
+  const inc = incomeByMonth(db, year, propertyId, s);
   const rate = s.taxes.reduce((a, t) => a + t.pct, 0) / 100;
   const months = MONTHS.map(m => {
     let remitted = 0, owner = 0;

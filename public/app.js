@@ -103,7 +103,8 @@ async function dashboard() {
     ${s.automationIssues?.length ? `<div class="notice bad-notice"><b>Automated messages need attention</b> <a href="#/automations">Open Automations</a><ul>${s.automationIssues.map(i =>
       `<li>${esc(i.automation)} to ${esc(i.guest_name || 'a guest')}: ${esc(i.error || i.status)}</li>`).join('')}</ul></div>` : ''}
     ${s.doorAlerts?.length ? `<div class="notice bad-notice"><b>Door codes need attention</b> <a href="#/locks">Open Locks</a><ul>${s.doorAlerts.map(a =>
-      `<li>${esc(a.guest || 'Guest')} arriving ${fmtDate(a.arrival)}: ${esc(a.problem)}</li>`).join('')}</ul></div>` : ''}
+      `<li>${esc(a.guest || 'Guest')} arriving ${fmtDate(a.arrival)}: ${esc(a.problem)}</li>`).join('')}</ul></div>`
+      : s.doorError ? `<div class="notice bad-notice"><b>Door lock sync is failing</b> <a href="#/locks">Open Locks</a><div class="sub">${esc(s.doorError)}</div></div>` : ''}
     <div class="grid">
       ${kpi('Occupancy · this month', pct(s.thisMonth.occupancy), `${s.thisMonth.nights} of ${s.thisMonth.available} nights`)}
       ${kpi('Revenue · this month', money(s.thisMonth.revenue), `ADR ${money(s.thisMonth.adr)} · RevPAR ${money(s.thisMonth.revpar)}`)}
@@ -236,8 +237,8 @@ async function calendarView() {
 async function bookingsView() {
   view.innerHTML = `<div class="toolbar"><input id="bq" placeholder="Search guest, email, ref…" aria-label="Search bookings" size="28">
     <select id="bs" aria-label="Status"><option value="">Any status</option><option>confirmed</option><option>new</option><option>request</option><option>inquiry</option><option>cancelled</option><option>block</option><option value="deleted">deleted in Beds24</option></select>
-    <select id="bc" aria-label="Channel"><option value="">Any channel</option><option>Airbnb</option><option>Booking.com</option><option>VRBO</option><option>Direct</option></select></div>
-    <div class="card" style="overflow-x:auto"><table><thead><tr><th>Guest</th><th>Property / room</th><th>Dates</th><th>Nights</th><th>Guests</th><th>Channel</th><th>Status</th><th>Total</th></tr></thead><tbody id="rows"></tbody></table></div>`;
+    <select id="bc" aria-label="Channel"><option value="">Any channel</option><option>Airbnb</option><option>Booking.com</option><option>VRBO</option><option>Direct</option><option>Other</option></select></div>
+    <div class="card" style="overflow-x:auto"><table><thead><tr><th>Guest</th><th>Property / room</th><th>Dates</th><th>Nights</th><th>Guests</th><th>Channel</th><th>Status</th><th>Total</th></tr></thead><tbody id="rows"></tbody></table><div id="bmore" class="sub" style="margin-top:8px"></div></div>`;
   const load = async () => {
     const live = stamp('bookings');
     const rows = await api('/bookings?' + q({ q: $('#bq').value, status: $('#bs').value, channel: $('#bc').value }));
@@ -245,6 +246,7 @@ async function bookingsView() {
     $('#rows').innerHTML = rows.map(b => `<tr title="${esc(b.notes || '')}"><td>${esc(b.guest_name || '—')}<div class="sub">${esc(b.email || '')}</div></td>
       <td>${esc(b.property_name)}<div class="sub">${esc(b.room_name)}</div></td><td>${fmtDate(b.arrival)} → ${fmtDate(b.departure)}</td><td>${b.nights}</td>
       <td>${b.adults + b.children}</td><td>${tag(b.channel)}${b.source === 'guesty' ? ' <span class="sub" title="Imported from Guesty history">Guesty</span>' : ''}</td><td>${statusTag(b.status)}</td><td>${money(b.price)}</td></tr>`).join('') || '<tr><td colspan="8" class="empty">No bookings</td></tr>';
+    $('#bmore').textContent = rows.length >= 500 ? 'Showing the 500 most recent bookings. Use search or filters to narrow.' : '';
   };
   let t; $('#bq').oninput = () => { clearTimeout(t); t = setTimeout(() => load().catch(fail), 250); };
   $('#bs').onchange = $('#bc').onchange = () => load().catch(fail);
@@ -727,7 +729,8 @@ function renderThread(th) {
     <div class="thead"><button class="back" id="iback" aria-label="Back to conversations">‹</button>
       <div><b>${esc(b?.guest_name || `Booking ${id}`)}</b> ${b ? tag(b.channel) + ' ' + statusTag(b.status) : ''}
       <div class="sub">${b ? `${fmtDate(b.arrival)} → ${fmtDate(b.departure)} · ${b.nights} night${b.nights === 1 ? '' : 's'}${(b.adults || 0) + (b.children || 0) ? ` · ${(b.adults || 0) + (b.children || 0)} guests` : ''}${b.property_name ? ' · ' + esc(b.property_name) : ''}` : ''}
-        ${th.door ? ` · 🔑 <b class="code">${esc(th.door.code)}</b>` : ''}</div></div>
+        ${th.door ? ` · 🔑 <b class="code">${esc(th.door.code)}</b>` : ''}</div>
+      ${b?.email || b?.phone ? `<div class="sub">${[b.email && `<a href="mailto:${esc(b.email)}">${esc(b.email)}</a>`, b.phone && `<a href="tel:${esc(b.phone)}">${esc(b.phone)}</a>`].filter(Boolean).join(' · ')}</div>` : ''}</div>
       <button id="ireload" title="Check for new messages" style="margin-left:auto">↻</button></div>
     <div class="msgs" id="imsgs">${messagesHtml(th)}</div>
     ${th.canReply ? `<div class="composer">
@@ -935,9 +938,10 @@ function eventsPanel(P) {
   const upcoming = P.events.filter(e => e.end_date >= today && e.start_date <= horizon);
   const scanLine = S.last ? (S.last.error ? `<span class="bad">Last scan failed: ${esc(S.last.error)}</span>`
     : `Last scan ${timeAgo(S.last.at)}: ${S.last.found} found, ${S.last.added} new${S.last.cost != null ? ` · about $${Math.max(0.01, S.last.cost).toFixed(2)}` : ''}`) : 'Not run yet.';
+  const scanning = pr.scanning || !!S.running;
   return `<div class="card"><div class="toolbar" style="margin:0 0 8px"><h3 style="margin:0">Upcoming events</h3><span style="margin-left:auto"></span>
-      ${S.aiReady ? `<button id="pscan" ${pr.scanning ? 'disabled' : ''}>${pr.scanning ? 'Searching the web…' : '🔎 Scan for events'}</button>` : ''}</div>
-    ${S.aiReady ? `<div class="sub">${pr.scanning ? 'The event scout is searching official schedules and event calendars. This takes a minute or two.' : scanLine}</div>`
+      ${S.aiReady ? `<button id="pscan" ${scanning ? 'disabled' : ''}>${scanning ? 'Searching the web…' : '🔎 Scan for events'}</button>` : ''}</div>
+    ${S.aiReady ? `<div class="sub">${scanning ? 'The event scout is searching official schedules and event calendars. This takes a minute or two.' : scanLine}</div>`
       : aiSetup('The event scout uses Claude with web search to find games, festivals, concerts and conferences near you and suggests price increases for them.')}
     ${S.last?.notes && !S.last.error ? `<div class="sub" style="margin-top:4px">${esc(S.last.notes)}</div>` : ''}
     ${sug.length ? `<div class="sugs">${sug.map(s => {
@@ -1128,17 +1132,35 @@ async function pricingView() {
   $('#psettings').ontoggle = e => { pr.open.settings = e.target.open; };
   $('#pevents').ontoggle = e => { pr.open.events = e.target.open; };
   if ($('#ptable')) $('#ptable').ontoggle = e => { pr.open.table = e.target.open; };
-  // Event scout: a scan takes a minute or two; the page stays usable meanwhile.
+  // Event scout: runs in the background on the server so reverse-proxy timeouts never cut a long web search short.
+  const pollScout = () => {
+    clearInterval(pageTimer);
+    pageTimer = setInterval(async () => {
+      if (routeOf()[0] !== 'pricing') { clearInterval(pageTimer); pageTimer = null; return; }
+      try {
+        const st = await api('/pricing/scout');
+        if (!st.running) {
+          clearInterval(pageTimer); pageTimer = null; pr.scanning = false;
+          if (st.last?.error) banner(st.last.error, true);
+          else if (st.last) banner(st.last.added ? `Found ${st.last.added} new event${st.last.added === 1 ? '' : 's'} to review.` : `No new events found (${st.last.found} checked).`, 'ok');
+          if (routeOf()[0] === 'pricing') pricingView();
+        }
+      } catch { /* retry on next tick */ }
+    }, 3000);
+  };
+  if (P.scout.running) { pr.scanning = true; pollScout(); } else pr.scanning = false;
   if ($('#pscan')) $('#pscan').onclick = async () => {
     if (pr.scanning) return;
     pr.scanning = true; $('#pscan').disabled = true;   // before anything is awaited: a second tap must not start a second scan
-    pricingView();
     try {
-      const r = await api('/pricing/scout', { method: 'POST' });
-      banner(r.added ? `Found ${r.added} new event${r.added === 1 ? '' : 's'} to review.` : `No new events found (${r.found} checked).`, 'ok');
-    } catch (err) { if (err.message !== 'login') banner(err.message, true); }
-    pr.scanning = false;
-    if (location.hash === '#/pricing') pricingView();
+      await api('/pricing/scout', { method: 'POST', body: { async: true } });
+      await pricingView();
+      pollScout();
+    } catch (err) {
+      pr.scanning = false;
+      if (err.message !== 'login') banner(err.message, true);
+      if (routeOf()[0] === 'pricing') pricingView();
+    }
   };
   view.querySelectorAll('[data-sadd]').forEach(b => b.onclick = () => {
     const box = b.closest('.sug');
@@ -1197,7 +1219,9 @@ async function pricingView() {
     if (!r.enough) { $('#psuggestout').textContent = `Not enough history yet (${r.nights} nights; 20 needed).`; return; }
     f.base.value = r.base;
     r.season.forEach((v, i) => { f['season' + i].value = v; }); r.dow.forEach((v, i) => { f['dow' + i].value = v; });
-    $('#psuggestout').textContent = `Filled in from ${r.nights} past nights (average ${money(r.adr)}/night). Review, then Save rules.`;
+    const feeNote = r.cleaningExcluded ? ', cleaning fees excluded'
+      : r.cleaningUnknown ? '; note: if past totals included cleaning fees, lower the base by cleaning fee ÷ avg nights' : '';
+    $('#psuggestout').textContent = `Filled in from ${r.nights} past nights (average ${money(r.adr)}/night${feeNote}). Review, then Save rules.`;
   };
   const ef = $('#peform');
   ef.onsubmit = e => {
@@ -1270,6 +1294,7 @@ async function automationsView() {
         <span class="event" ${timed ? 'hidden' : ''}>wait <input type="number" name="delay" min="0" max="1440" value="${a.delay_minutes ?? 5}" style="width:5em" aria-label="Minutes to wait"> minutes</span></div>
       <div class="toolbar" style="margin:0"><span class="sub">Channels:</span>${CHANNEL_LIST.map(c => `<label class="sub"><input type="checkbox" name="ch" value="${c}" ${!a.channels || a.channels.includes(c) ? 'checked' : ''}> ${c}</label>`).join('')}
         <label class="sub">Only stays of at least <input type="number" name="min_nights" min="1" max="60" value="${a.min_nights || ''}" style="width:4em"> nights</label></div>
+      <div class="sub warn direct-warn" ${!a.channels || a.channels.includes('Direct') ? '' : 'hidden'}>Direct bookings: Beds24's API only delivers to Airbnb, Booking.com and VRBO. Use Beds24 Auto Actions (Outgoing Email) for Direct guests instead.</div>
       <textarea name="body" rows="6" maxlength="5000" aria-label="Message">${esc(a.body || '')}</textarea>
       <div class="chips">${vars.map(v => `<button type="button" class="chip" data-var="${v}">{${v}}</button>`).join('')}</div>
       <div class="toolbar" style="margin:0"><select name="pb" aria-label="Preview with a booking"><option value="">Preview with a booking…</option>${A.bookings.map(b => `<option value="${b.id}">${esc(b.guest_name || 'Guest')} · ${fmtDate(b.arrival)}</option>`).join('')}</select>
@@ -1279,7 +1304,7 @@ async function automationsView() {
   view.innerHTML = `${!A.connected ? '<div class="notice">Connect Beds24 in Settings; messages are sent through it.</div>' : ''}
     ${A.error ? `<div class="notice">Automations problem: ${esc(A.error)}</div>` : ''}
     <div class="notice" style="background:var(--bg);color:var(--ink);border:1px solid var(--line)">Turn these on <b>on switch day</b>, after Beds24 is connected to your channels and has synced.
-      Don't also set up the same messages as Beds24 Auto Actions (guests would get them twice). Switching an automation on never sends a backlog: only messages due from then on.</div>
+      These deliver to OTA channels (Airbnb, Booking.com, VRBO) through Beds24 — don't duplicate them in Beds24 Auto Actions (use Beds24 Auto Actions with Outgoing Email for Direct guests only). Switching an automation on never sends a backlog: only messages due from then on.</div>
     <div class="cols">
       <div class="card"><h3>Automations</h3>
         ${A.automations.map(a => `<div class="auto ${a.enabled ? 'on' : ''}">
@@ -1287,7 +1312,7 @@ async function automationsView() {
           <div style="flex:1;min-width:0"><b>${esc(a.name)}</b><div class="sub">${esc(a.when)}${a.channels ? ' · ' + a.channels.join(', ') : ''}${a.min_nights ? ` · ${a.min_nights}+ nights` : ''}</div>
             ${am.editing === a.id ? editor(a) : `<div class="sub snip2">${esc(a.body.slice(0, 120))}${a.body.length > 120 ? '…' : ''}</div>`}</div>
           ${am.editing === a.id ? '' : `<div><a href="#" data-edit="${a.id}">edit</a> · <a href="#" data-del="${a.id}">delete</a></div>`}</div>`).join('')}
-        ${am.editing === 'new' ? `<div class="auto"><div style="flex:1">${editor({ anchor: 'arrival', offset_days: -1, at_time: '10:00' })}</div></div>` : '<button id="anew" style="margin-top:8px">+ New automation</button>'}
+        ${am.editing === 'new' ? `<div class="auto"><div style="flex:1">${editor({ anchor: 'arrival', offset_days: -1, at_time: '10:00', channels: ['Airbnb', 'Booking.com', 'VRBO', 'Other'] })}</div></div>` : '<button id="anew" style="margin-top:8px">+ New automation</button>'}
       </div>
       <div class="stack" style="max-width:none">
         <div class="card" style="overflow-x:auto"><h3>Coming up (14 days)</h3>${A.upcoming.length ? `<table class="pv"><tr><th>When</th><th>Message</th><th>Guest</th><th></th></tr>${A.upcoming.map(u => `<tr>
@@ -1322,6 +1347,8 @@ async function automationsView() {
   view.querySelectorAll('form.amform').forEach(f => {
     const sync = () => { const timed = ['arrival', 'departure'].includes(f.anchor.value); f.querySelector('.timed').hidden = !timed; f.querySelector('.event').hidden = timed; };
     f.anchor.onchange = sync;
+    const syncDirect = () => { const dw = f.querySelector('.direct-warn'); if (dw) dw.hidden = !f.querySelector('[name=ch][value="Direct"]')?.checked; };
+    f.querySelectorAll('[name=ch]').forEach(cb => cb.onchange = syncDirect);
     // Insert fill-ins where the cursor last was (clicking a chip takes focus away from the message box).
     let pos = f.body.value.length;
     const remember = () => { pos = f.body.selectionStart; };
@@ -1677,7 +1704,7 @@ async function homeView() {
     ${props.map(p => `<div class="cols" style="margin-top:14px">
       <form class="card stack hclimate" data-pid="${p.id}" style="max-width:none"><h3>${H.properties.length > 1 ? esc(p.name) + ' · ' : ''}Thermostat around bookings</h3>
         <label><input type="checkbox" name="enabled" ${p.climate.enabled ? 'checked' : ''}> <b>Adjust the thermostat for bookings</b></label>
-        <div class="sub">Set once at each change, so guests can still adjust it during their stay. Now: <b>${p.phase === 'occupied' ? 'guest temperatures' : 'eco (no guests)'}</b>.</div>
+        <div class="sub">Set once at each change, so guests can still adjust it during their stay (owner blocks are treated as vacant). Now: <b>${p.phase === 'occupied' ? 'guest temperatures' : 'eco (no guests)'}</b>.</div>
         <div class="chips">${checks(thermostats, 'thermostats', p.climate.thermostats)}</div>
         <div class="toolbar" style="margin:0">${num('occupiedHeat', 'Guests: heat to', p.climate.occupiedHeat)}${num('occupiedCool', 'Guests: cool to', p.climate.occupiedCool)}
           ${num('vacantHeat', 'Empty: heat to', p.climate.vacantHeat)}${num('vacantCool', 'Empty: cool to', p.climate.vacantCool)}</div>
@@ -1769,12 +1796,25 @@ async function renderDevices() {
 // ---------- Direct booking site ----------
 const st = { property: null };
 async function shrinkImage(file, max = 2000) {
-  const img = await createImageBitmap(file);
-  const scale = Math.min(1, max / Math.max(img.width, img.height));
-  const c = document.createElement('canvas');
-  c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
-  c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-  return c.toDataURL('image/jpeg', 0.85);
+  let img, w, h, cleanup = () => {};
+  try {
+    if (typeof createImageBitmap !== 'function') throw 0;
+    img = await createImageBitmap(file);
+    w = img.width; h = img.height;
+    cleanup = () => img.close?.();
+  } catch {
+    const url = URL.createObjectURL(file);
+    cleanup = () => URL.revokeObjectURL(url);
+    img = await new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = no; i.src = url; });
+    w = img.naturalWidth || img.width; h = img.naturalHeight || img.height;
+  }
+  try {
+    const scale = Math.min(1, max / Math.max(w, h));
+    const c = document.createElement('canvas');
+    c.width = Math.round(w * scale); c.height = Math.round(h * scale);
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    return c.toDataURL('image/jpeg', 0.85);
+  } finally { cleanup(); }
 }
 
 async function siteView() {
@@ -1821,7 +1861,7 @@ async function siteView() {
     <div class="card stack" style="max-width:none;margin-top:14px"><h3>Photos</h3>
       <div class="toolbar" style="margin:0"><label class="sub">Add photos <input type="file" id="sfiles" accept="image/*" multiple></label>
         ${S.connected ? '<button type="button" id="simport">Import from Beds24</button>' : ''}<span class="sub" id="sup"></span></div>
-      <div class="sub">The first photo is the big one. Photos are resized to 2000 px before upload.</div>
+      <div class="sub">The first photo is the big one. Photos are resized to 2000 px before upload. Beds24's API rarely exposes property photos, so uploading directly here is recommended.</div>
       <div class="photos">${S.photos.map((p, i) => `<div class="ph" data-id="${p.id}"><img src="${base}/photo/${p.id}" alt="" loading="lazy">
         <input value="${esc(p.caption || '')}" placeholder="Caption" data-cap="${p.id}"><div class="toolbar" style="margin:4px 0 0">
         <button type="button" data-mv="-1" ${i ? '' : 'disabled'}>←</button><button type="button" data-mv="1" ${i < S.photos.length - 1 ? '' : 'disabled'}>→</button><button type="button" data-del>Delete</button></div></div>`).join('') || '<div class="empty">No photos yet.</div>'}</div>
@@ -1839,7 +1879,7 @@ async function siteView() {
   };
   if ($('#sfill')) $('#sfill').onclick = async () => {
     if (!confirm('Replace the title, description, house rules, neighbourhood and cancellation text with your Beds24 listing text?')) return;
-    try { await api('/site', { method: 'POST', body: { propertyId: s.propertyId, title: '', intro: '', houseRules: '', neighbourhood: '', cancellation: '' } }); await siteView(); banner('Refilled from your listing.', 'ok'); }
+    try { await api('/site', { method: 'POST', body: { propertyId: s.propertyId, title: null, intro: null, houseRules: null, neighbourhood: null, cancellation: null } }); await siteView(); banner('Refilled from your listing.', 'ok'); }
     catch (err) { if (err.message !== 'login') banner(err.message, true); }
   };
   const photosNow = () => [...view.querySelectorAll('.ph')].map(el => +el.dataset.id);
@@ -1938,7 +1978,11 @@ const money2 = n => (n < 0 ? '−$' : '$') + Math.abs(n).toLocaleString('en-US',
 const smoney = n => (n < 0 ? '−' : '') + money(Math.abs(n));
 const moneyCell = n => Math.round(n) ? smoney(n) : '<span class="sub">–</span>';
 function downloadCsv(name, rows) {
-  const csv = rows.map(r => r.map(v => { const s = String(v ?? ''); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; }).join(',')).join('\n');
+  const csv = rows.map(r => r.map(v => {
+    let s = String(v ?? '');
+    if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  }).join(',')).join('\n');
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = name; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
@@ -1974,9 +2018,12 @@ async function moneyView() {
         ${row('<b>Expenses</b>', P.months.map(m => -m.expenses), -P.total.expenses, 'strong')}
         ${row('<b>Profit</b>', P.months.map(m => m.profit), P.total.profit, 'strong total')}</table></div>
       <div class="sub" style="margin-top:8px">Income is counted by night of stay (a stay crossing months counts partly in each), like the Dashboard. Channel fees are Beds24's commission where the channel reports it; for imported Guesty history, total minus payout. Faded months are still to come (bookings on the books and repeating expenses).</div></div>
-      <form class="card stack" id="mset" style="max-width:none;margin-top:14px"><h3>Cleaning cost</h3>
+      <form class="card stack" id="mset" style="max-width:none;margin-top:14px"><h3>Costs &amp; direct payment fees</h3>
         <label class="sub">Estimated cleaning cost per stay ($), counted at each checkout <input name="cleaningPerStay" type="number" min="0" step="1" value="${M.settings.cleaningPerStay ?? ''}" style="width:8em"></label>
-        <div class="sub">Use this if you don't enter each Turno payment as an expense; leave empty if you do.</div><div><button class="primary">Save</button></div></form>`;
+        <div class="sub">Use this if you don't enter each Turno payment as an expense; leave empty if you do.</div>
+        <div class="toolbar" style="margin:0"><label class="sub">Direct booking card fee (e.g. Stripe 2.9% + $0.30): <input name="directFeePct" type="number" min="0" max="20" step="0.01" value="${M.settings.directFeePct || ''}" placeholder="0" style="width:5.5em"> %</label>
+          <label class="sub">+ $<input name="directFeeFixed" type="number" min="0" max="50" step="0.01" value="${M.settings.directFeeFixed || ''}" placeholder="0.00" style="width:5.5em"> per stay</label></div>
+        <div class="sub">Applied to Direct stays when Beds24 doesn't report a commission, so P&amp;L and expected payouts match your Stripe deposit.</div><div><button class="primary">Save</button></div></form>`;
   } else if (mn.tab === 'expenses') {
     const e = mn.edit || { date: M.today, category: 'Supplies', amount: '', vendor: '', description: '', repeat: null, until: '', property_id: null };
     const total = M.expenses.reduce((a, x) => a + (x.repeat ? 0 : x.amount), 0);
@@ -1989,7 +2036,8 @@ async function moneyView() {
         <label class="sub" style="flex:2">Note<br><input name="description" value="${esc(e.description)}" style="width:100%"></label></div>
       <div class="toolbar" style="margin:0"><label class="sub"><input type="checkbox" name="repeat" ${e.repeat ? 'checked' : ''}> Repeats monthly</label>
         <label class="sub">until (optional) <input type="date" name="until" value="${esc(e.until || '')}"></label>
-        <label class="sub">Receipt (photo or PDF) <input type="file" name="receipt" accept="image/*,application/pdf"></label></div>
+        <label class="sub">Receipt (photo or PDF) <input type="file" name="receipt" accept="image/*,application/pdf"></label>
+        ${mn.edit?.has_receipt ? '<label class="sub"><input type="checkbox" name="removeReceipt"> Remove attached receipt</label>' : ''}</div>
       <div class="toolbar" style="margin:0"><button class="primary">${mn.edit ? 'Save changes' : 'Add expense'}</button>${mn.edit ? '<button type="button" id="mcancel">Cancel</button>' : ''}</div></form>
       <div class="card" style="margin-top:14px"><div class="toolbar"><h3 style="margin:0">${M.year} expenses</h3><span class="sub">${money2(total)} one-off${M.expenses.some(x => x.repeat) ? ' plus monthly items' : ''}</span>
         <span style="margin-left:auto"></span><button type="button" id="mexpcsv">Download CSV</button></div>
@@ -2015,6 +2063,7 @@ async function moneyView() {
       <div class="chips">${M.channels.map(c => `<label class="sub"><input type="checkbox" name="remit_${esc(c)}" ${S.remits[c] ? 'checked' : ''}> ${esc(c)} collects it</label>`).join('')}</div>
       <div class="sub">Tax rates you pay on the other bookings:</div>
       <div id="mrates">${(S.taxes.length ? S.taxes : [{ name: '', pct: '' }]).map(t => `<div class="toolbar rate" style="margin:0"><input placeholder="Name, e.g. State lodging tax" value="${esc(t.name)}" data-k="name" style="flex:1"><input type="number" step="0.01" min="0" max="30" placeholder="%" value="${t.pct}" data-k="pct" style="width:6em"> %<button type="button" class="rm">Remove</button></div>`).join('')}</div>
+      <label class="sub"><input type="checkbox" name="taxIncluded" ${S.taxIncluded ? 'checked' : ''}> Beds24 totals on owner-taxed bookings already include lodging tax (back out tax instead of adding on top)</label>
       <div class="toolbar" style="margin:0"><button type="button" id="maddrate">Add a rate</button><button class="primary">Save</button></div></form>
       <div class="card" style="margin-top:14px"><div class="toolbar"><h3 style="margin:0">${M.year}</h3><span class="sub">Revenue by night of stay</span><span style="margin-left:auto"></span><button type="button" id="mtaxcsv">Download CSV</button></div>
       <div class="grid">${T.quarters.map(qq => kpi(qq.quarter, money(qq.due), `on ${money(qq.owner)} you report`)).join('')}</div>
@@ -2041,14 +2090,23 @@ async function moneyView() {
     $('#mcsv').onclick = () => downloadCsv(`profit-and-loss-${M.year}.csv`, [['', ...P.months.map(m => mlabel(m.month)), 'Total'],
       ['Booked', ...P.months.map(m => m.gross), P.total.gross], ['Channel fees', ...P.months.map(m => -m.fees), -P.total.fees], ['Income', ...P.months.map(m => m.net), P.total.net],
       ...P.expenses.map(x => [x.category, ...x.months.map(v => -v), -x.total]), ['Expenses', ...P.months.map(m => -m.expenses), -P.total.expenses], ['Profit', ...P.months.map(m => m.profit), P.total.profit]]);
-    $('#mset').onsubmit = e => { e.preventDefault(); done(() => api('/money/settings', { method: 'POST', body: { cleaningPerStay: e.target.cleaningPerStay.value } }), 'Saved.'); };
+    $('#mset').onsubmit = e => {
+      e.preventDefault();
+      const f = e.target;
+      done(() => api('/money/settings', { method: 'POST', body: {
+        cleaningPerStay: f.cleaningPerStay.value,
+        directFeePct: f.directFeePct.value || 0,
+        directFeeFixed: f.directFeeFixed.value || 0,
+      } }), 'Saved.');
+    };
   }
   if (mn.tab === 'expenses') {
     $('#mexp').onsubmit = async e => {
       e.preventDefault();
       const f = e.target, file = f.receipt.files[0];
       const body = { id: mn.edit?.id, date: f.date.value, category: f.category.value, amount: f.amount.value, vendor: f.vendor.value, description: f.description.value,
-        repeat: f.repeat.checked ? 'monthly' : null, until: f.until.value, propertyId: f.propertyId?.value ?? null };
+        repeat: f.repeat.checked ? 'monthly' : null, until: f.until.value, propertyId: f.propertyId?.value ?? null,
+        removeReceipt: !file && !!f.removeReceipt?.checked };
       try { if (file) body.receipt = await fileToDataUrl(file); } catch { return banner('Couldn\'t read that receipt.', true); }
       // The edit is only cleared once it's saved: a failed save retried must update, not add a second expense.
       done(() => api('/money/expense', { method: 'POST', body }), mn.edit ? 'Expense updated.' : 'Expense added.', () => { mn.edit = null; });
@@ -2071,7 +2129,7 @@ async function moneyView() {
       e.preventDefault();
       const remits = Object.fromEntries(M.channels.map(c => [c, e.target.elements[`remit_${c}`].checked]));
       const taxes = [...view.querySelectorAll('.rate')].map(r => ({ name: r.querySelector('[data-k=name]').value, pct: r.querySelector('[data-k=pct]').value })).filter(t => t.name || t.pct);
-      done(() => api('/money/settings', { method: 'POST', body: { remits, taxes } }), 'Tax settings saved.');
+      done(() => api('/money/settings', { method: 'POST', body: { remits, taxes, taxIncluded: e.target.taxIncluded.checked } }), 'Tax settings saved.');
     };
     $('#mtaxcsv').onclick = () => downloadCsv(`lodging-tax-${M.year}.csv`, [['Month', 'Collected by channels', 'You report', ...T.settings.taxes.map(t => `${t.name} (${t.pct}%)`), 'Estimated due'],
       ...T.months.map(m => [m.month, m.remitted, m.owner, ...m.byTax.map(x => x.amount), m.due])]);

@@ -9,12 +9,14 @@ const STATUSES = ['confirmed', 'new', 'request', 'cancelled', 'black', 'inquiry'
 
 /** Beds24 channel codes vary; collapse them to the four we care about. */
 export function normalizeChannel(b) {
-  const raw = `${b.channel || ''} ${b.referer || ''}`.toLowerCase();
+  const ch = String(b.channel || '').toLowerCase();
+  const raw = `${ch} ${b.apiSource || ''} ${b.referer || ''}`.toLowerCase();
   if (raw.includes('airbnb')) return 'Airbnb';
-  // Beds24's own booking page is channel "bookingpage": a direct booking, not Booking.com.
-  if (/bookingpage|direct|beds24|manual/.test(raw)) return 'Direct';
-  if (raw.includes('booking')) return 'Booking.com';
   if (/vrbo|homeaway/.test(raw)) return 'VRBO';
+  // Beds24's own booking page is channel "bookingpage": a direct booking, not Booking.com.
+  if (ch.includes('bookingpage') || /\bbookingpage\b/.test(raw)) return 'Direct';
+  if (raw.includes('booking')) return 'Booking.com';
+  if (/direct|beds24|manual/.test(raw) && (!ch || /direct|beds24|manual/.test(ch))) return 'Direct';
   if (!b.channel) return 'Direct';
   return 'Other';
 }
@@ -101,7 +103,7 @@ export async function reconcileDeleted(db, client, today = iso(Date.now()), rows
 }
 
 /** Full sync on first run (1 year back), incremental via modifiedFrom afterwards. */
-export async function syncBeds24(db, client) {
+export async function syncBeds24(db, client, { checkDeleted = false } = {}) {
   const props = await client.getAll('/properties', { includeAllRooms: true });
   upsertProperties(db, props);
 
@@ -113,10 +115,10 @@ export async function syncBeds24(db, client) {
   const bookings = await client.getAll('/bookings', { ...query, status: STATUSES });
   upsertBookings(db, bookings);
 
-  // Deletions never show up as modifications: once a day (and on a fresh connection) check what is still there.
+  // Deletions never show up as modifications: check once a day, on a fresh connection, or when the user presses Sync manually.
   const checked = getSetting(db, 'last_full_check');
   let deleted = 0;
-  if (!checked || Date.parse(checked) < Date.now() - 24 * HOUR) {
+  if (checkDeleted || !checked || Date.parse(checked) < Date.now() - 24 * HOUR) {
     const r = await reconcileDeleted(db, client, today, last ? null : bookings);
     deleted = r.deleted;
     if (!r.skipped) setSetting(db, 'last_full_check', new Date().toISOString());

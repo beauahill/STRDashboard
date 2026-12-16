@@ -8,6 +8,7 @@ import { thread, savedReplies, fmtTime, BUILTIN_VARS } from './messages.js';
 import { recommend, listEvents } from './pricing.js';
 import { FIELDS, fetchListing } from './listing.js';
 import { doorSettings, localToday } from './doors.js';
+import { guideSettings, checkinFor } from './guide.js';
 import { periodStats } from './stats.js';
 import { addDays, diffDays } from './sync.js';
 import * as stats from './analytics.js';
@@ -195,9 +196,15 @@ export async function draftReply(db, bookingId, { instructions = '', client = nu
   const ds = doorSettings(db);
   const today = localToday(ds.tz);
   const confirmed = ['confirmed', 'new'].includes(b.status);
-  // Access details (door code, address, directions, guidebook link) only once the stay is close, within the same
-  // lookahead the door codes use: a guest two months out doesn't need them, and a draft mustn't be able to hand them over.
-  const access = confirmed && diffDays(today, b.arrival) <= ds.lookahead;
+  const notOver = b.departure >= today;
+  const closeEnough = diffDays(today, b.arrival) <= ds.lookahead;
+  let needsCheckin = false;
+  if (confirmed && notOver && b.channel === 'Direct') {
+    try { needsCheckin = guideSettings(db, b.property_id).requireDirect && !checkinFor(db, bookingId)?.signed_at; } catch { /* unknown property */ }
+  }
+  // Access details (door code, address, directions, Wi-Fi password, lock/gate codes) only once the stay is close,
+  // still active, and (for Direct stays when required) after online check-in is completed.
+  const access = confirmed && notOver && !needsCheckin && closeEnough;
   const p = property(db, b.property_id);
   const notes = getSetting(db, `ai_notes_${b.property_id}`);
   const saved = savedReplies(db);
@@ -212,14 +219,17 @@ export async function draftReply(db, bookingId, { instructions = '', client = nu
   ];
   if (confirmed) {
     if (access && t.vars.door_code) stay.push(`Door code: ${t.vars.door_code} (works from check-in time to checkout time)`);
-    if (access && t.vars.guidebook_link) stay.push(`Guidebook link: ${t.vars.guidebook_link}`);
-    // The owner's property details (Wi-Fi, parking...) only when the host actually hands them out, i.e. they are a
-    // {fill-in} in a saved reply or an automated message; whatever else is kept there (an alarm code, the cleaner's
-    // number) stays out of the prompt. Anything address-like is an access detail.
+    if ((access || (needsCheckin && closeEnough)) && t.vars.guidebook_link) {
+      stay.push(`Guidebook link: ${t.vars.guidebook_link}${needsCheckin ? ' (guest must complete online check-in here before receiving the address, door code, or Wi-Fi password)' : ''}`);
+    }
+    // The owner's property details (parking, check-in tips...) only when the host actually hands them out, i.e. they
+    // are a {fill-in} in a saved reply or an automated message; whatever else is kept there stays out of the prompt.
+    // Sensitive access details (address, Wi-Fi, codes, pins, lock/gate/garage info) are withheld until `access` is true.
     const used = new Set([...saved.map(r => r.body), ...db.prepare('SELECT body FROM automations').all().map(x => x.body)]
       .flatMap(s => [...s.matchAll(/\{(\w+)\}/g)].map(m => m[1])));
+    const sensitiveVar = /address|wifi|wi_fi|password|passcode|code|pin|lock|key|gate|garage|alarm|entry|door/i;
     for (const [k, v] of Object.entries(t.vars)) {
-      if (v && !BUILTIN_VARS.includes(k) && used.has(k) && (access || !/address/.test(k))) stay.push(`${k.replace(/_/g, ' ')}: ${v}`);
+      if (v && !BUILTIN_VARS.includes(k) && used.has(k) && (access || !sensitiveVar.test(k))) stay.push(`${k.replace(/_/g, ' ')}: ${v}`);
     }
   }
   const listing = await listingFor(db, client, b.property_id);

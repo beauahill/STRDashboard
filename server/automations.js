@@ -13,30 +13,34 @@ const userError = msg => Object.assign(new Error(msg), { status: 400 });
 const HOUR = 3600e3;
 export const ANCHORS = ['booked', 'cancelled', 'dates_changed', 'arrival', 'departure'];
 const CHANNELS = ['Airbnb', 'Booking.com', 'VRBO', 'Direct', 'Other'];
+// Beds24's POST /bookings/messages only delivers to OTA bookings, not Direct bookings from the booking page.
+// Starter automations therefore target OTA channels by default; Direct guests should be emailed via Beds24 Auto Actions.
+const OTA_CHANNELS = ['Airbnb', 'Booking.com', 'VRBO', 'Other'];
 
 const STARTERS = [
-  { name: 'Booking confirmation', anchor: 'booked', delay_minutes: 5,
+  { name: 'Booking confirmation', anchor: 'booked', delay_minutes: 5, channels: OTA_CHANNELS,
     body: 'Hi {guest_first_name}, thank you for booking {property_name}! We\'re excited to host you from {check_in_date} to {check_out_date}. Check-in is from {check_in_time}; I\'ll send door code and arrival details a couple of days before. Let me know if you have any questions!' },
-  { name: 'Check-in instructions', anchor: 'arrival', offset_days: -2, at_time: '10:00',
+  { name: 'Check-in instructions', anchor: 'arrival', offset_days: -2, at_time: '10:00', channels: OTA_CHANNELS,
     body: 'Hi {guest_first_name}, your stay at {property_name} starts {check_in_date}!\n\nCheck-in: from {check_in_time}\nDoor code: {door_code} (works on both doors from check-in until {check_out_time} on {check_out_date})\n\nLet me know if you need anything before you arrive. Safe travels!' },
-  { name: 'Check-in day', anchor: 'arrival', offset_days: 0, at_time: '09:00',
+  { name: 'Check-in day', anchor: 'arrival', offset_days: 0, at_time: '09:00', channels: OTA_CHANNELS,
     body: 'Good morning {guest_first_name}! The house is ready for you from {check_in_time} today. Your door code is {door_code}. Enjoy Laramie!' },
-  { name: 'Mid-stay check-in', anchor: 'arrival', offset_days: 1, at_time: '10:00', min_nights: 3,
+  { name: 'Mid-stay check-in', anchor: 'arrival', offset_days: 1, at_time: '10:00', min_nights: 3, channels: OTA_CHANNELS,
     body: 'Hi {guest_first_name}, just checking in: is everything good at the house? Let me know if there\'s anything you need.' },
-  { name: 'Checkout reminder', anchor: 'departure', offset_days: -1, at_time: '18:00',
+  { name: 'Checkout reminder', anchor: 'departure', offset_days: -1, at_time: '18:00', channels: OTA_CHANNELS,
     body: 'Hi {guest_first_name}, a quick reminder that checkout is tomorrow at {check_out_time}. Thanks so much for staying with us!' },
-  { name: 'Review request', anchor: 'departure', offset_days: 1, at_time: '11:00',
+  { name: 'Review request', anchor: 'departure', offset_days: 1, at_time: '11:00', channels: OTA_CHANNELS,
     body: 'Hi {guest_first_name}, thanks again for staying at {property_name}! If you enjoyed it, a review would mean a lot to us. We\'d love to host you again.' },
-  { name: 'Cancellation', anchor: 'cancelled', delay_minutes: 5,
+  { name: 'Cancellation', anchor: 'cancelled', delay_minutes: 5, channels: OTA_CHANNELS,
     body: 'Hi {guest_first_name}, we\'re sorry your plans changed and your stay has been cancelled. We hope to host you another time!' },
-  { name: 'Dates changed', anchor: 'dates_changed', delay_minutes: 5,
-    body: 'Hi {guest_first_name}, your stay is now {check_in_date} to {check_out_date}. Check-in is from {check_in_time}. Your door code is {door_code}.' },
+  { name: 'Dates changed', anchor: 'dates_changed', delay_minutes: 5, channels: OTA_CHANNELS,
+    body: 'Hi {guest_first_name}, your stay is now {check_in_date} to {check_out_date}. Check-in is from {check_in_time}. Your door code will be updated to match your new dates.' },
 ];
 
 export function seedAutomations(db) {
   if (db.prepare('SELECT COUNT(*) n FROM automations').get().n) return;
-  const add = db.prepare(`INSERT INTO automations(name,anchor,offset_days,at_time,delay_minutes,min_nights,body,sort,enabled) VALUES(?,?,?,?,?,?,?,?,0)`);
-  STARTERS.forEach((a, i) => add.run(a.name, a.anchor, a.offset_days ?? 0, a.at_time ?? null, a.delay_minutes ?? 0, a.min_nights ?? null, a.body, i));
+  const add = db.prepare(`INSERT INTO automations(name,anchor,offset_days,at_time,delay_minutes,channels,min_nights,body,sort,enabled) VALUES(?,?,?,?,?,?,?,?,?,0)`);
+  STARTERS.forEach((a, i) => add.run(a.name, a.anchor, a.offset_days ?? 0, a.at_time ?? null, a.delay_minutes ?? 0,
+    a.channels ? JSON.stringify(a.channels) : null, a.min_nights ?? null, a.body, i));
 }
 
 const parse = a => ({ ...a, channels: a.channels ? JSON.parse(a.channels) : null, enabled: !!a.enabled });
@@ -195,7 +199,14 @@ export async function runAutomations(db, client, now = new Date(), send = (booki
       if (sch.when < enabledAt && !fresh) continue;
       const stamp = now.toISOString(), when = sch.when.toISOString();
       if (now > sch.expires) {
-        if (prev) { putSend.run(a.id, b.id, key, 'failed', when, null, `Not sent before its deadline${prev.error ? ': ' + prev.error : ''}`, prev.body, stamp); result.failed++; }
+        if (prev) {
+          putSend.run(a.id, b.id, key, 'failed', when, null, `Not sent before its deadline${prev.error ? ': ' + prev.error : ''}`, prev.body, stamp);
+          result.failed++;
+        } else if ((!firstSeen || firstSeen <= sch.expires) && now.getTime() - sch.expires.getTime() <= 7 * 24 * HOUR) {
+          // App/sync was down across the entire send window: record the failure so the owner sees it and gets alerted.
+          putSend.run(a.id, b.id, key, 'failed', when, null, 'Not sent before its deadline (missed send window)', null, stamp);
+          result.failed++;
+        }
         continue;
       }
       const vars = templateVars(db, b);
@@ -228,13 +239,16 @@ export function upcoming(db, now = new Date(), days = 14) {
     .all(addDays(now.toISOString().slice(0, 10), -35), addDays(now.toISOString().slice(0, 10), days + 31));
   const out = [];
   for (const a of listAutomations(db).filter(x => x.enabled && ['arrival', 'departure'].includes(x.anchor))) {
+    const enabledAt = new Date(a.enabled_at || 0);
     for (const b of bookings) {
       if (!eligible(a, b)) continue;
       const done = db.prepare("SELECT status FROM automation_sends WHERE automation_id = ? AND booking_id = ? AND key = ''").get(a.id, b.id);
       if (done && ['sent', 'skipped', 'failed'].includes(done.status)) continue;
       const sch = schedule(a, b, ds);
       if (sch.when > end || now > sch.expires) continue;
-      if (sch.when < new Date(a.enabled_at || 0)) continue;
+      const firstSeen = b.first_seen ? new Date(b.first_seen) : null;
+      const fresh = firstSeen && firstSeen > sch.when && firstSeen >= enabledAt;
+      if (sch.when < enabledAt && !fresh) continue;
       const vars = templateVars(db, b);
       out.push({ automationId: a.id, automation: a.name, bookingId: b.id, guest: b.guest_name, channel: b.channel,
         when: sch.when.toISOString(), status: done?.status || 'scheduled', missing: missingVars(a.body, vars), preview: fillTemplate(a.body, vars) });

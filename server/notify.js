@@ -3,9 +3,10 @@
 // notifications were switched on (or older than a day) is ever sent.
 import { randomBytes } from 'node:crypto';
 import { getSetting, setSetting } from './db.js';
-import { doorAlerts } from './doors.js';
+import { doorAlerts, doorSettings } from './doors.js';
 import { upsertBookings } from './sync.js';
 import { homeNotifications } from './ha.js';
+import { isSiteDomain } from './site.js';
 
 const userError = msg => Object.assign(new Error(msg), { status: 400 });
 export const NOTIFY_DEFAULTS = {
@@ -67,8 +68,16 @@ export function regenerateTopic(db) {
   return s;
 }
 
-/** The app's public address, for "tap to open" links. Railway provides it; otherwise the last address used. */
-export const appOrigin = db => process.env.RAILWAY_PUBLIC_DOMAIN ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}` : getSetting(db, 'app_origin');
+/** The app's public admin address, for "tap to open" links. Skips custom booking-site domains so links open the dashboard. */
+export function appOrigin(db) {
+  const explicit = (process.env.APP_ORIGIN || '').trim().replace(/\/+$/, '');
+  if (explicit) return explicit;
+  const rail = (process.env.RAILWAY_PUBLIC_DOMAIN || '').trim();
+  if (rail && !isSiteDomain(db, rail)) return `https://${rail}`;
+  const saved = (getSetting(db, 'app_origin') || '').trim().replace(/\/+$/, '');
+  if (saved && !isSiteDomain(db, saved)) return saved;
+  return null;
+}
 
 /** Send one notification (ntfy's JSON publishing: POST to the server root). */
 export async function publish(s, n, fetchImpl = fetch) {
@@ -134,19 +143,24 @@ export function collect(db, now = Date.now()) {
   const booking = b => [b.channel, stay(b) && `${stay(b)} (${plural(b.nights, 'night')})`, (b.adults || 0) + (b.children || 0) ? plural((b.adults || 0) + (b.children || 0), 'guest') : '',
     b.price ? `$${Math.round(b.price).toLocaleString('en-US')}` : ''].filter(Boolean).join(' · ');
   if (s.bookings) {
-    // Only bookings made since notifications were switched on: the first full sync never floods the phone.
-    for (const b of db.prepare(`SELECT * FROM bookings WHERE source = 'beds24' AND id > 0 AND status IN ('confirmed','new','request') AND booked_at IS NOT NULL`).all()) {
-      if (!(at(b.booked_at) >= since) || !pending('booking', b.id)) continue;
+    // Only bookings made (or inquiries/requests accepted) since notifications were switched on: the first full sync never floods the phone.
+    for (const b of db.prepare(`SELECT * FROM bookings WHERE source = 'beds24' AND id > 0 AND status IN ('confirmed','new','request') AND (confirmed_at IS NOT NULL OR booked_at IS NOT NULL)`).all()) {
+      const when = at(b.confirmed_at || b.booked_at);
+      if (!(when >= since) || !pending('booking', b.id)) continue;
       const request = b.status === 'request';
       out.push({
         title: request ? `Booking request from ${b.guest_name || 'a guest'}: respond within 24 hours` : `New booking: ${b.guest_name || 'guest'}`,
-        message: booking(b), tags: [request ? 'bell' : 'house'], priority: request ? 4 : 3, click: link('/#/bookings'), refs: [['booking', b.id]], time: at(b.booked_at),
+        message: booking(b), tags: [request ? 'bell' : 'house'], priority: request ? 4 : 3, click: link('/#/bookings'), refs: [['booking', b.id]], time: when,
       });
     }
   }
   if (s.cancellations) {
+    // Beds24 also marks expired inquiries and declined requests as 'cancelled'; skip rows we only ever saw as inquiry/request.
+    const nonStaySnap = db.prepare("SELECT 1 FROM booking_snapshots WHERE booking_id = ? AND status IN ('inquiry','request')");
+    const wasDemand = db.prepare('SELECT 1 FROM demand_signals WHERE booking_id = ?');
+    const neverBooked = b => !b.confirmed_at && (!!nonStaySnap.get(b.id) || !!wasDemand.get(b.id));
     for (const b of db.prepare(`SELECT * FROM bookings WHERE source = 'beds24' AND id > 0 AND status = 'cancelled' AND cancelled_at IS NOT NULL`).all()) {
-      if (!(at(b.cancelled_at) >= since) || !pending('cancelled', b.id)) continue;
+      if (neverBooked(b) || !(at(b.cancelled_at) >= since) || !pending('cancelled', b.id)) continue;
       out.push({ title: `Cancelled: ${b.guest_name || 'guest'}`, message: booking(b), tags: ['x'], priority: 3, click: link('/#/bookings'), refs: [['cancelled', b.id]], time: at(b.cancelled_at) });
     }
   }
@@ -164,19 +178,25 @@ export function collect(db, now = Date.now()) {
     for (const r of db.prepare("SELECT ref FROM notification_log WHERE kind = 'door'").all()) {
       if (!live.has(r.ref.split(':')[0])) db.prepare("DELETE FROM notification_log WHERE kind = 'door' AND ref = ?").run(r.ref);
     }
-    // A code still being programmed right after a booking isn't a problem yet; give it 30 minutes. On check-in day a
-    // problem that is still there is said once more.
+    // A code still being programmed right after a future booking isn't a problem yet; give it 30 minutes.
+    // Never defer same-day arrivals, in-house stays, or hard Seam/lock errors.
     for (const d of alerts) {
       const ref = `${d.id}:${d.arrival}${d.checkin ? ':checkin' : ''}`;
-      if ((d.firstSeen && at(d.firstSeen) > now - 30 * 60e3) || !pending('door', ref)) continue;
+      if ((!d.checkin && !d.inHouse && !d.urgent && d.firstSeen && at(d.firstSeen) > now - 30 * 60e3) || !pending('door', ref)) continue;
       const when = d.inHouse ? 'is staying now' : d.checkin ? 'arrives today' : `arrives ${short(d.arrival)}`;
       out.push({ title: `Door code problem: ${d.guest || 'guest'} ${when}`, message: d.problem, tags: ['key', 'warning'], priority: 4,
         click: link('/#/locks'), refs: [['door', ref]], time: now });
     }
+    const day = new Date(now).toISOString().slice(0, 10);
+    // If Seam itself is failing while automatic codes are on, alert once a day even before any arrival enters the 2-day window.
+    const doorErr = getSetting(db, 'door_error');
+    if (doorSettings(db).auto && getSetting(db, 'seam_api_key') && doorErr && !alerts.length && pending('door_err', day)) {
+      out.push({ title: 'Door lock sync is failing', message: doorErr, tags: ['key', 'warning'], priority: 4,
+        click: link('/#/locks'), refs: [['door_err', day]], time: now });
+    }
     // If Beds24 stops syncing, messages stop arriving too, so say so (once a day). Time the app was down doesn't count:
     // a restart after an outage isn't a sync problem.
     const lastSync = at(getSetting(db, 'last_sync'));
-    const day = new Date(now).toISOString().slice(0, 10);
     if (getSetting(db, 'beds24_refresh_token') && lastSync && Math.max(lastSync, boot.at) < now - 3600e3 && pending('sync', day)) {
       out.push({ title: 'Beds24 hasn\'t synced for over an hour', message: `New messages and bookings may be missing. ${getSetting(db, 'last_sync_error') || 'Open Settings to check the connection.'}`,
         tags: ['warning'], priority: 4, click: link('/#/settings'), refs: [['sync', day]], time: now });

@@ -101,3 +101,18 @@ test('named ranges and the full page payload', () => {
   const scoped = analytics(db, TODAY, { propertyId: 99 });
   assert.equal(scoped.headline.ytd.current.revenue, 0, 'property filter applies');
 });
+
+test('cancellations excludes expired inquiries and declined requests that were never confirmed', () => {
+  const db = setup();
+  // Booking 7: expired inquiry (Beds24 sets status='cancelled', snapshot stayed 'inquiry', never confirmed).
+  db.prepare(`INSERT INTO bookings(id,property_id,room_id,status,channel,arrival,departure,nights,guest_name,price,booked_at,cancelled_at,source)
+    VALUES(7,1,10,'cancelled','Airbnb','2026-10-28','2026-10-30',2,'Ivy Expired',500,'2026-10-01T10:00:00Z','2026-10-02T10:00:00Z','beds24')`).run();
+  db.prepare("INSERT INTO booking_snapshots(booking_id,status,arrival,departure) VALUES(7,'inquiry','2026-10-28','2026-10-30')").run();
+  // Booking 8: declined request tracked in demand_signals, never confirmed.
+  db.prepare(`INSERT INTO bookings(id,property_id,room_id,status,channel,arrival,departure,nights,guest_name,price,booked_at,cancelled_at,source)
+    VALUES(8,1,10,'cancelled','VRBO','2026-10-29','2026-10-31',2,'Rex Declined',600,'2026-10-03T10:00:00Z','2026-10-04T10:00:00Z','beds24')`).run();
+  db.prepare("INSERT INTO demand_signals(booking_id,kind,room_id,arrival,departure,channel,seen_at) VALUES(8,'request',10,'2026-10-29','2026-10-31','VRBO','2026-10-03T10:00:00Z')").run();
+  const c = cancellations(db, '2026-10-01', '2026-11-01');
+  assert.equal(c.cancelled, 1, 'only the real cancelled booking (id 5) counts');
+  assert.equal(c.lostRevenue, 400);
+});

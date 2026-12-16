@@ -124,3 +124,30 @@ test('a payout marked received with no date gets the property\'s date, not the U
   try { assert.equal(markPayout(db, 2, { amount: 380 }).receivedOn, '2026-12-24'); } finally { Date.now = realNow; }
   assert.equal(db.prepare('SELECT received_on FROM payouts_received WHERE booking_id = 2').get().received_on, '2026-12-24');
 });
+
+test('taxIncluded backs out tax on owner-remitted bookings, direct Stripe fees apply to Direct payouts/P&L, and spoofed receipts are rejected', () => {
+  const db = setup();
+  // Booking 2 is Direct $400. With taxIncluded: true and 10% total tax (and no b.tax), taxable base is 400 / 1.10 = 363.64, tax due = 36.36.
+  saveMoneySettings(db, { taxes: [{ name: 'Lodging', pct: 10 }], taxIncluded: true, directFeePct: 2.9, directFeeFixed: 0.30 });
+  const tr = taxReport(db, 2026);
+  assert.equal(tr.total.owner, 363.64);
+  assert.equal(tr.total.due, 36.36);
+
+  // When Beds24 explicitly reports b.tax on a Direct booking, taxIncluded subtracts b.tax directly.
+  db.prepare('UPDATE bookings SET tax = 40 WHERE id = 2').run();
+  const tr2 = taxReport(db, 2026);
+  assert.equal(tr2.total.owner, 360);
+  assert.equal(tr2.total.due, 36);
+
+  // Direct Stripe fee: 2.9% of $400 + $0.30 = $11.90 -> expected payout $388.10.
+  const pay = payouts(db, '2026-03-01').find(p => p.id === 2);
+  assert.equal(pay.feesKnown, true);
+  assert.equal(pay.fees, 11.9);
+  assert.equal(pay.expected, 388.1);
+
+  // Spoofed PNG magic bytes rejected.
+  assert.throws(() => saveExpense(db, {
+    date: '2026-01-10', category: 'Supplies', amount: 12,
+    receipt: 'data:image/png;base64,' + Buffer.from('<html>not a png</html>').toString('base64'),
+  }), /valid JPEG, PNG/i);
+});

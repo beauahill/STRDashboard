@@ -29,18 +29,25 @@ Nothing here touches your live listings yet.
 - [ ] **Prices and minimum stays for the next 12 months.** This is the most important step: if prices
       aren't set when you connect, Beds24 sends its base rate and **overwrites your current Airbnb/VRBO
       prices**. Match what's live on Airbnb today. Quickest: on the dashboard's **Pricing** page, click
-      "Suggest from my history", review the rules, then **Apply → Next 12 months**. (Or set ranges by hand on
-      the **Rates** page.) Then check a few nights in Beds24.
+      "Suggest from my history" (cleaning fees from your Guesty CSV are excluded automatically), compare the
+      suggested prices against your live Airbnb screenshots for 3–5 upcoming weekends/weekdays, review the
+      rules, then **Apply → Next 12 months**. (Or set ranges by hand on the **Rates** page.) Then check a few
+      nights in Beds24.
 - [ ] **AirDNA**: its pricing connects through Guesty (or straight to Airbnb), not Beds24, so it stops setting
       your prices when Guesty goes. Don't reconnect it straight to Airbnb: it would fight Beds24 over Airbnb
       prices and leave VRBO and Booking.com out. The dashboard's **Pricing** page takes over (run the **event
-      scout** once so upcoming events are in), and you can keep AirDNA's market data as a reference.
+      scout** once so upcoming 2027 events are in), and you can keep AirDNA's market data as a reference.
 - [ ] **Blocked dates** from your screenshots (Rates page → select the nights → "block").
 - [ ] **Automated messages (dashboard → Automations)**: edit the starter messages to match your Guesty ones
       (wording and timing), and add any others. Put your Wi-Fi, address, parking etc. under **Property
       details** so they can be used as `{wifi_password}`-style fill-ins. Write plain text: Airbnb and
-      Booking.com don't show formatting, and Booking.com doesn't allow links. **Leave them all off** for now;
-      Guesty is still messaging guests. Don't set the same messages up as Beds24 Auto Actions.
+      Booking.com don't show formatting, and Booking.com blocks links — if you add `{guidebook_link}` to
+      Check-in instructions, exclude Booking.com from that automation and add a link-free Check-in automation
+      just for Booking.com. **Leave them all off** for now; Guesty is still messaging guests.
+- [ ] **Direct-booking emails (Beds24 Auto Actions)**: Beds24's messaging API only delivers to OTA channels
+      (Airbnb, Booking.com, VRBO). The dashboard's starter automations exclude `Direct` by default — set up
+      **Outgoing Email** Auto Actions in Beds24 for **Direct bookings only** (confirmation, check-in with
+      `[GUESTCUSTOMQ10]` for the door code, checkout reminder), and do not duplicate OTA automations in Beds24.
 - [ ] **Booking confirmation template** (Beds24: Settings → Guest Management → Confirmation Messages). VRBO
       requires a confirmation from the channel manager, so keep Beds24's one even with the dashboard's
       "Booking confirmation" automation (or switch that automation to exclude VRBO).
@@ -50,9 +57,18 @@ Nothing here touches your live listings yet.
 - [ ] **Door code in the check-in message**: the "Check-in instructions" automation already includes
       `{door_code}`, and waits rather than sends if a code isn't ready. Keep it within 14 days of arrival (the
       Locks page "create codes" setting). The code is also saved on the Beds24 booking (`[GUESTCUSTOMQ10]`)
-      if you ever want it in a Beds24 message.
+      for your Direct-guest Beds24 email Auto Actions.
 - [ ] **Booking page for direct bookings**: set up Beds24's booking page and connect a payment provider
       (e.g. Stripe) for deposits and payments. Make a test booking, then cancel it.
+- [ ] **Pre-cutover live dry run (15 min)**:
+      1. Press **Sync** and open **Listing** once to verify address, house rules, and room details pulled cleanly.
+      2. Block 1 far-future test night on **Rates**, press **Sync**, and verify it stays shown as **Blocked**
+         (and does not appear in your Turno feed), then unblock it.
+      3. Inspect your test Direct booking in **Bookings**: if Beds24 included lodging tax in its total, tick
+         **Beds24 totals on owner-taxed bookings already include lodging tax** under **Money → Taxes**; also
+         enter Stripe's fee (`2.9%` + `$0.30`) under **Money → Profit & loss** so expected payouts match Stripe.
+      4. If Home Assistant is connected, press **Apply now** under **Smart home** once and confirm your
+         thermostat updates cleanly.
 
 ## Phase 3 · Switch-over day (2–3 hours)
 
@@ -82,6 +98,8 @@ Do one channel at a time, and check each before moving on.
       steps.
 - [ ] ⚠️ **VRBO only sends bookings made after you connect.** Add every existing upcoming VRBO booking to
       Beds24 by hand (or via iCal) **before** the calendar goes live, or those dates could be sold twice.
+      Set **Referer** to `VRBO` on manually entered VRBO bookings so the dashboard classifies them as VRBO
+      rather than Direct.
 
 **Turno**
 - [ ] In Turno, replace the property's Guesty calendar link with the dashboard's **Cleaning → Turno link**.
@@ -106,9 +124,10 @@ Do one channel at a time, and check each before moving on.
 
 **Automated messages**
 - [ ] Turn off Guesty's automated messages.
-- [ ] After Beds24 has synced, switch on your automations (dashboard → Automations). Nothing already due is
-      sent; check **Coming up** lists what you expect, and skip anything a guest already received from
-      Guesty.
+- [ ] Wait until **all channels** (Airbnb, Booking.com, manually entered VRBO, and Direct bookings) are in
+      Beds24 and press **Sync** first, then switch on your automations (dashboard → Automations). Turning them
+      on after every existing stay is synced prevents spurious "Booking confirmation" messages on imported
+      stays. Check **Coming up** lists what you expect, and skip anything a guest already received from Guesty.
 
 **Messages**
 - [ ] Open the dashboard's **Inbox** and check a recent Airbnb conversation shows up. If Airbnb messages
@@ -134,7 +153,8 @@ Do one channel at a time, and check each before moving on.
 3. In the app: **Booking site** → add photos, check the text, paste your Beds24 booking page link if it differs,
    preview, then tick **Site is live**.
 4. Optional: add your own domain (e.g. book.yourdomain.com) as a custom domain on the Railway service, point its
-   CNAME at Railway, and enter it on the Booking site page.
+   CNAME at Railway, and enter it on the Booking site page. (The custom domain serves only the public site and
+   guest guidebooks — keep your Railway domain for the owner dashboard.)
 5. Make a test booking for a night far ahead, then cancel it in Beds24. Then point Guesty's direct booking links
    at the new site before cancelling Guesty.
 
@@ -142,6 +162,7 @@ Do one channel at a time, and check each before moving on.
 
 1. In the app: **Guidebook** → fill in check-in steps, Wi-Fi, the house guide, local tips and the checkout list.
    Use **Preview** to see it as your next guest will.
-2. Add `{guidebook_link}` to the "Check-in instructions" automation (and any saved replies). The door code also
-   shows in the guidebook from the chosen number of days before check-in.
+2. Add `{guidebook_link}` to the "Check-in instructions" automation for Airbnb/VRBO (and any saved replies; keep
+   Booking.com on a separate link-free Check-in automation). The door code, address, and Wi-Fi password only
+   appear in the guidebook from the chosen number of days before check-in.
 3. For direct bookings, tick **Direct guests check in online first** to collect the agreement signature and an ID.

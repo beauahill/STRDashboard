@@ -1032,3 +1032,86 @@ test('a sync runs at boot, and Sync pressed while one is running is a 409, never
   assert.equal(st.lastSyncError, null);
   assert.equal((await call('/api/sync', {})).status, 200, 'and a sync can run again');
 });
+
+test('pre-launch hardening: custom domain isolation, og:image, CSP sandbox, check-in rate limit, async Event Scout, retired rooms & Guesty automations filter', async t => {
+  const day = n => new Date(Date.now() + n * 864e5).toISOString().slice(0, 10);
+  const ai = await fakeAnthropic({
+    delay: 60,
+    searches: 1,
+    toolCall: () => ({ name: 'report_events', input: { events: [{
+      name: 'Async Test Festival', first_night: day(30), last_night: day(31), city: 'Laramie',
+      category: 'festival', impact: 'high', suggested_pct: 35, suggested_min_stay: 2,
+      confidence: 'confirmed', evidence: 'Official.', source_url: 'https://example.org', matches_event_id: 0,
+    }], notes: '' } }),
+  });
+  t.after(() => ai.close());
+  const dbPath = join(tmp(), 'db.sqlite');
+  const s = start({ APP_PASSWORD: 'pw', DB_PATH: dbPath, ANTHROPIC_BASE_URL: ai.url, RAILWAY_PUBLIC_DOMAIN: 'dash.example.app' });
+  t.after(() => s.child.kill());
+  await s.ready;
+  const sid = (await fetch(s.url('/api/login'), { method: 'POST', headers: JSON_H, body: '{"password":"pw"}' })).headers.get('set-cookie').split(';')[0];
+  const call = (p, body) => fetch(s.url(p), { method: body ? 'POST' : 'GET', headers: { cookie: sid, ...JSON_H }, body: body && JSON.stringify(body) })
+    .then(async r => ({ status: r.status, json: await r.json(), headers: r.headers }));
+
+  assert.equal((await call('/api/demo', {})).status, 200);
+  const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+  // 1. Custom booking domain serves public site + og:image on custom domain, blocks /api/* and dashboard static files.
+  const site = (await call('/api/site')).json.site;
+  const up = await call('/api/site/photos', { propertyId: site.propertyId, dataUrl: PNG });
+  assert.equal((await call('/api/site', { propertyId: site.propertyId, enabled: false, domain: 'book.example.com' })).status, 200);
+  const termsOff = await fetch(s.url('/terms'), { headers: { 'x-forwarded-host': 'book.example.com' } });
+  assert.equal(termsOff.status, 200);
+  assert.ok(!(await termsOff.text()).includes('← '), 'no broken back link on /terms while site is disabled');
+  assert.equal((await call('/api/site', { propertyId: site.propertyId, enabled: true, domain: 'book.example.com' })).status, 200);
+  const home = await fetch(s.url('/'), { headers: { 'x-forwarded-host': 'book.example.com' } });
+  assert.equal(home.status, 200);
+  assert.match(await home.text(), new RegExp(`property="og:image" content="https://book\\.example\\.com/photo/${up.json.id}"`));
+  assert.equal((await fetch(s.url('/api/login'), { method: 'POST', headers: { ...JSON_H, 'x-forwarded-host': 'book.example.com' }, body: '{"password":"pw"}' })).status, 404, '/api/login blocked on custom domain');
+  assert.equal((await fetch(s.url('/index.html'), { headers: { 'x-forwarded-host': 'book.example.com' } })).status, 404, 'dashboard HTML blocked on custom domain');
+
+  // 2. CSP sandbox on /api/money/receipt and /api/guide/id, plus rate-limit on /guide/<token>/checkin.
+  const exp = await call('/api/money/expense', { date: day(0), category: 'Supplies', amount: 25, receipt: PNG });
+  const recRes = await fetch(s.url(`/api/money/receipt?id=${exp.json.id}`), { headers: { cookie: sid } });
+  assert.match(recRes.headers.get('content-security-policy') || '', /sandbox/);
+
+  const g = (await call('/api/guide')).json;
+  await call('/api/guide', { propertyId: g.guide.propertyId, requireDirect: true });
+  const direct = (await call(`/api/guide?property=${g.guide.propertyId}`)).json.stays.find(x => x.channel === 'Direct');
+  const gPath = new URL(direct.url).pathname;
+  for (let i = 0; i < 15; i++) {
+    const bad = await fetch(s.url(gPath + '/checkin'), { method: 'POST', headers: { 'x-forwarded-for': '198.51.100.9' }, body: JSON.stringify({ name: 'X', agree: false }) });
+    assert.equal(bad.status, 400);
+  }
+  const limited = await fetch(s.url(gPath + '/checkin'), { method: 'POST', headers: { 'x-forwarded-for': '198.51.100.9' }, body: JSON.stringify({ name: 'X', agree: false }) });
+  assert.equal(limited.status, 429, 'check-in POST is rate-limited');
+  const okCi = await fetch(s.url(gPath + '/checkin'), { method: 'POST', headers: { 'x-forwarded-for': '198.51.100.10' }, body: JSON.stringify({ name: 'Dee Direct', agree: true, idDataUrl: PNG }) });
+  assert.equal(okCi.status, 200);
+  const idRes = await fetch(s.url(`/api/guide/id?booking=${direct.id}`), { headers: { cookie: sid } });
+  assert.match(idRes.headers.get('content-security-policy') || '', /sandbox/);
+  assert.match(idRes.headers.get('cache-control') || '', /private/);
+
+  // 3. Async Event Scout returns 202 immediately and finishes in background.
+  assert.equal((await call('/api/ai/key', { apiKey: 'sk-ant-api03-http-test-key-0000000000' })).status, 200);
+  const started = await call('/api/pricing/scout', { async: true });
+  assert.equal(started.status, 202);
+  assert.equal(started.json.running, true);
+  let polled;
+  for (let i = 0; i < 40; i++) {
+    await sleep(30);
+    polled = (await call('/api/pricing/scout')).json;
+    if (!polled.running) break;
+  }
+  assert.equal(polled.running, false);
+  assert.equal(polled.last.added, 1);
+
+  // 4. Retired rooms (qty = 0) excluded from /api/calendar, and negative-ID Guesty properties excluded from /api/automations.
+  const { openDb } = await import('../server/db.js');
+  const db = openDb(dbPath);
+  db.exec("INSERT INTO properties(id,name) VALUES(-99,'Guesty Old'); INSERT INTO rooms(id,property_id,name,qty) VALUES(999,101,'Retired Room',0);");
+  db.close();
+  const cal = (await call('/api/calendar')).json;
+  assert.ok(!cal.rooms.some(r => r.id === 999), 'retired qty=0 room hidden from calendar');
+  const autos = (await call('/api/automations')).json;
+  assert.ok(autos.properties.every(p => p.id > 0), 'negative-ID Guesty properties hidden from automations');
+});

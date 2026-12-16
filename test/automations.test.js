@@ -139,6 +139,8 @@ test('booking made and booking cancelled', async () => {
 
 test('dates changed: noticed once, retried while waiting for the door code, dropped if dates change again', async () => {
   const { db, sent, send } = setup();
+  const dc = auto(db, 'Dates changed');
+  saveAutomation(db, { ...dc, body: `${dc.body}\nCode: {door_code}` });
   enable(db, 'Dates changed', new Date('2026-11-01T00:00:00Z'));
   book(db, { id: 1, arrival: '2026-12-01', departure: '2026-12-03' }, new Date('2026-10-01T00:00:00Z'));
   await runAutomations(db, null, new Date('2026-11-05T10:00:00Z'), send);   // first sighting: snapshot only
@@ -264,10 +266,10 @@ test('a booking request accepted late still gets its confirmation, once', async 
   const { db, sent, send } = setup();
   enable(db, 'Booking confirmation', new Date('2026-10-01T00:00:00Z'));
   // Asked on Oct 10, accepted on Oct 13: the message is due from the acceptance, not from the request.
-  book(db, { id: 1, status: 'request', channel: 'bookingpage', arrival: '2026-11-20', departure: '2026-11-22', bookingTime: '2026-10-10T15:00:00Z' }, new Date('2026-10-10T15:01:00Z'));
+  book(db, { id: 1, status: 'request', channel: 'vrbo', arrival: '2026-11-20', departure: '2026-11-22', bookingTime: '2026-10-10T15:00:00Z' }, new Date('2026-10-10T15:01:00Z'));
   await runAutomations(db, null, new Date('2026-10-10T15:10:00Z'), send);
   assert.equal(sent.length, 0, 'a request is not a booking yet');
-  book(db, { id: 1, status: 'confirmed', channel: 'bookingpage', arrival: '2026-11-20', departure: '2026-11-22', bookingTime: '2026-10-10T15:00:00Z', modifiedTime: '2026-10-13T09:00:00Z' });
+  book(db, { id: 1, status: 'confirmed', channel: 'vrbo', arrival: '2026-11-20', departure: '2026-11-22', bookingTime: '2026-10-10T15:00:00Z', modifiedTime: '2026-10-13T09:00:00Z' });
   await runAutomations(db, null, new Date('2026-10-13T09:02:00Z'), send);
   assert.equal(sent.length, 0, 'the 5-minute delay runs from the acceptance');
   await runAutomations(db, null, new Date('2026-10-13T09:08:00Z'), send);
@@ -293,4 +295,37 @@ test('a guest name shaped like a placeholder is sent as plain text, not treated 
   assert.deepEqual([r.sent, r.waiting], [1, 0]);
   assert.match(sent[0].text, /^Hi door_code, your stay at Laramie Retreat/);
   assert.match(sent[0].text, /Door code: 4242/);
+});
+
+test('starter automations exclude Direct, starter Dates changed sends without a door code, missed windows fail visibly, and upcoming includes fresh last-minute stays', async () => {
+  const { db, sent, send } = setup();
+  for (const a of listAutomations(db)) {
+    assert.ok(Array.isArray(a.channels) && !a.channels.includes('Direct'), `${a.name} excludes Direct by default`);
+  }
+  enable(db, 'Booking confirmation', new Date('2026-10-01T00:00:00Z'));
+  book(db, { id: 10, channel: 'bookingpage', arrival: '2026-11-20', departure: '2026-11-22', bookingTime: '2026-10-10T10:00:00Z' }, new Date('2026-10-10T10:00:00Z'));
+  await runAutomations(db, null, new Date('2026-10-10T10:10:00Z'), send);
+  assert.equal(sent.length, 0, 'Direct stay is skipped by starter OTA automations');
+
+  // Starter Dates changed works for far-out stays (>14 days away) without waiting for {door_code}.
+  enable(db, 'Dates changed', new Date('2026-10-01T00:00:00Z'));
+  book(db, { id: 11, arrival: '2027-03-01', departure: '2027-03-04' }, new Date('2026-10-01T00:00:00Z'));
+  await runAutomations(db, null, new Date('2026-10-05T10:00:00Z'), send);
+  book(db, { id: 11, arrival: '2027-03-02', departure: '2027-03-05' });
+  await runAutomations(db, null, new Date('2026-10-05T10:15:00Z'), send);
+  await runAutomations(db, null, new Date('2026-10-05T10:25:00Z'), send);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /Tuesday, March 2 to Friday, March 5/);
+
+  // Missed send window during downtime surfaces as failed instead of vanishing silently.
+  enable(db, 'Checkout reminder', new Date('2026-10-01T00:00:00Z'));
+  book(db, { id: 12, arrival: '2026-10-10', departure: '2026-10-12' }, new Date('2026-10-05T00:00:00Z'));
+  await runAutomations(db, null, mt('2026-10-13', '12:00'), send);
+  assert.ok(history(db).some(h => h.booking_id === 12 && h.status === 'failed' && /missed send window/i.test(h.error)));
+
+  // Fresh last-minute booking past normal scheduled time appears in upcoming().
+  enable(db, 'Check-in instructions', mt('2026-11-01', '00:00'));
+  book(db, { id: 13, arrival: '2026-11-11', departure: '2026-11-13' }, mt('2026-11-10', '14:00'));
+  const up = upcoming(db, mt('2026-11-10', '14:05'));
+  assert.ok(up.some(u => u.bookingId === 13 && u.automation === 'Check-in instructions'), 'fresh last-minute stay shows in upcoming');
 });

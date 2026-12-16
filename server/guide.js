@@ -6,7 +6,7 @@ import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { getSetting, setSetting } from './db.js';
 import { addDays } from './sync.js';
 import { doorCodesFor, doorSettings, localToday, zonedTimeToUtc } from './doors.js';
-import { siteSettings } from './site.js';
+import { siteSettings, matchesFileMagic } from './site.js';
 
 const err = (msg, status = 400) => Object.assign(new Error(msg), { status });
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -99,6 +99,7 @@ export function saveCheckin(db, bookingId, { name, agree, idDataUrl }, meta = {}
   if (!m) throw err('Add a photo of your ID (driver\'s license or passport).');
   const data = Buffer.from(m[2], 'base64');
   if (data.length > 5e6) throw err('That photo is too large (5 MB at most).');
+  if (!matchesFileMagic(data, m[1])) throw err('Add a valid JPEG, PNG or WebP photo of your ID.');
   db.prepare(`INSERT INTO guide_checkins(booking_id, name, signed_at, ip, user_agent, id_mime, id_data, id_deleted_at) VALUES(?,?,?,?,?,?,?,NULL)
     ON CONFLICT(booking_id) DO UPDATE SET name = excluded.name, signed_at = excluded.signed_at, ip = excluded.ip, user_agent = excluded.user_agent,
     id_mime = excluded.id_mime, id_data = excluded.id_data, id_deleted_at = NULL`)
@@ -134,9 +135,9 @@ export function guideFor(db, bookingId, now = Date.now()) {
   const address = vars.address || [lp.address, lp.city, lp.state, lp.postcode].filter(Boolean).join(', ');
   const needsCheckin = confirmed && g.requireDirect && b.channel === 'Direct' && b.source === 'beds24' && !checkinFor(db, bookingId)?.signed_at;
   const access = phase === 'access' && !needsCheckin;
-  // The Wi-Fi password only while the guest can be in the house (plus the day after checkout); long after checkout
-  // the link stops being a guidebook at all.
-  const wifi = phase === 'access' || (phase === 'after' && today <= addDays(b.departure, 1));
+  // The Wi-Fi password only while the guest has access (checked in if Direct, plus the day after checkout); long after
+  // checkout the link stops being a guidebook at all.
+  const wifi = access || (phase === 'after' && !needsCheckin && today <= addDays(b.departure, 1));
   const over = phase === 'after' && today > addDays(b.departure, 60);
   // The agreement lives on the booking site, whose default web address exists even if the site was never set up.
   let termsUrl = null;
@@ -222,6 +223,29 @@ ${sec('help', 'Help', `${g.phone ? `<p>Call or text: <a href="tel:${esc(g.phone.
   const key = 'guide-check-${esc(token).slice(0, 12)}';
   let done = {}; try { done = JSON.parse(localStorage.getItem(key) || '{}'); } catch {}
   document.querySelectorAll('ul.check input').forEach(c => { c.checked = !!done[c.dataset.i]; c.onchange = () => { done[c.dataset.i] = c.checked; try { localStorage.setItem(key, JSON.stringify(done)); } catch {} }; });
+  async function encodePhoto(file) {
+    const draw = src => {
+      const w = src.naturalWidth || src.width, h = src.naturalHeight || src.height;
+      const scale = Math.min(1, 1800 / Math.max(w, h));
+      const c = document.createElement('canvas'); c.width = Math.round(w * scale); c.height = Math.round(h * scale);
+      c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
+      return c.toDataURL('image/jpeg', 0.85);
+    };
+    if (typeof createImageBitmap === 'function') {
+      try { const bm = await createImageBitmap(file); const out = draw(bm); bm.close?.(); return out; } catch {}
+    }
+    try {
+      const url = URL.createObjectURL(file);
+      try {
+        const im = await new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = () => no(new Error('Could not decode photo')); i.src = url; });
+        return draw(im);
+      } finally { URL.revokeObjectURL(url); }
+    } catch {}
+    if (/^image\\/(jpeg|png|webp)$/i.test(file.type) && file.size <= 4.5e6) {
+      return await new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = () => no(new Error('Could not read photo')); r.readAsDataURL(file); });
+    }
+    throw new Error('Could not read that photo. Please upload a JPEG, PNG or WebP image.');
+  }
   const f = document.getElementById('ck');
   if (f) f.onsubmit = async e => {
     e.preventDefault();
@@ -229,11 +253,9 @@ ${sec('help', 'Help', `${g.phone ? `<p>Call or text: <a href="tel:${esc(g.phone.
     const file = f.elements.idphoto.files[0]; if (!file) return;
     btn.disabled = true; btn.textContent = 'Uploading…';
     try {
-      const img = await createImageBitmap(file), scale = Math.min(1, 1800 / Math.max(img.width, img.height));
-      const c = document.createElement('canvas'); c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
-      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      const idDataUrl = await encodePhoto(file);
       const res = await fetch(location.pathname.replace(/\\/$/, '') + '/checkin', { method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ name: f.elements.fullname.value, agree: f.elements.agree.checked, idDataUrl: c.toDataURL('image/jpeg', 0.85) }) });
+        body: JSON.stringify({ name: f.elements.fullname.value, agree: f.elements.agree.checked, idDataUrl }) });
       const j = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(j.error || 'Something went wrong. Please try again.');
       location.reload();

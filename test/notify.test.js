@@ -236,3 +236,38 @@ test("a restart after downtime doesn't raise the 'Beds24 hasn't synced' alarm", 
   boot.at = NOW - 61 * 60e3;
   assert.equal(collect(db, NOW).filter(i => i.refs[0][0] === 'sync').length, 1, 'up for an hour without a sync is a problem');
 });
+
+test('appOrigin skips booking-site custom domains and honors APP_ORIGIN; converted inquiries alert; expired inquiries do not; urgent door alerts skip grace', async () => {
+  const { appOrigin } = await import('../server/notify.js');
+  const db = setup();
+  setSetting(db, 'site', JSON.stringify({ 1: { enabled: true, domain: 'book.example.com' } }));
+  setSetting(db, 'app_origin', 'https://book.example.com');
+  assert.equal(appOrigin(db), null, 'custom booking domain is never used as dashboard origin');
+  process.env.APP_ORIGIN = 'https://dash.example.app/';
+  try { assert.equal(appOrigin(db), 'https://dash.example.app'); } finally { delete process.env.APP_ORIGIN; }
+
+  // Converted inquiry (>24h old booked_at, just confirmed_at) triggers a new-booking alert.
+  addBooking(db, { id: 50, booked_at: ago(60 * 24 * 5), first_seen: ago(60 * 24 * 5) });
+  db.prepare('UPDATE bookings SET confirmed_at = ? WHERE id = 50').run(ago(2));
+  const items = collect(db, NOW);
+  assert.ok(items.some(i => i.refs[0][0] === 'booking' && i.refs[0][1] === 50), 'converted inquiry alerts on confirmation');
+
+  // Expired inquiry (cancelled with snapshot status='inquiry' and no confirmed_at) must NOT fire a cancellation alert.
+  addBooking(db, { id: 51, status: 'cancelled', booked_at: ago(60 * 24), cancelled_at: ago(3), first_seen: ago(60 * 24) });
+  db.prepare("INSERT INTO booking_snapshots(booking_id, status, arrival, departure) VALUES(51, 'inquiry', '2026-10-16', '2026-10-18')").run();
+  assert.ok(!collect(db, NOW).some(i => i.refs[0][0] === 'cancel' && i.refs[0][1] === 51), 'expired inquiry suppressed');
+
+  // Same-day arrival door alert bypasses the 30-min first_seen grace period.
+  db.exec("INSERT INTO locks(device_id,name,room_id) VALUES('d1','Front door',10)");
+  setSetting(db, 'door_auto', '1');
+  setSetting(db, 'door_last_run', new Date(NOW).toISOString());
+  addBooking(db, { id: 52, arrival: '2026-10-13', departure: '2026-10-15', first_seen: ago(2), booked_at: ago(60 * 48) });
+  assert.ok(collect(db, NOW).some(i => i.refs[0][0] === 'door' && i.title.includes('arrives today')), 'same-day check-in alerts immediately');
+
+  // Door sync failure (door_error) alerts even when no arrival is within 2 days.
+  const db2 = setup();
+  setSetting(db2, 'door_auto', '1');
+  setSetting(db2, 'seam_api_key', 'seam_test_key_12345');
+  setSetting(db2, 'door_error', 'Seam auth failed');
+  assert.ok(collect(db2, NOW).some(i => i.refs[0][0] === 'door_err' && /Seam auth failed/.test(i.message)));
+});

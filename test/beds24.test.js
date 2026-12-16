@@ -145,3 +145,43 @@ test('the daily check leaves everything alone when Beds24 answers with an empty 
   assert.equal(status(db, 1), 'confirmed');
   assert.equal(getSetting(db, 'last_sync'), before, 'a failed sync keeps its watermark');
 });
+
+test('concurrent requests share a single token refresh, 429 carries retryAfter, channel precedence favors OTAs, and checkDeleted sweeps immediately', async () => {
+  const { normalizeChannel } = await import('../server/sync.js');
+  assert.equal(normalizeChannel({ channel: 'booking', referer: 'Beds24' }), 'Booking.com');
+  assert.equal(normalizeChannel({ channel: 'direct', referer: 'VRBO' }), 'VRBO');
+  assert.equal(normalizeChannel({ channel: 'manual', apiSource: 'airbnb' }), 'Airbnb');
+  assert.equal(normalizeChannel({ channel: 'expedia', referer: 'manual' }), 'Other');
+
+  // Single-flight token refresh when multiple concurrent calls fire after expiry.
+  const f = fakeBeds24();
+  let tokenCalls = 0;
+  f.override['/authentication/token'] = async () => {
+    tokenCalls++;
+    await new Promise(r => setTimeout(r, 30));
+    return f.json({ token: 't-shared', expiresIn: 86400 });
+  };
+  const { db, client } = await connected(f);
+  setSetting(db, 'beds24_token_exp', '0');
+  await Promise.all([client.get('/properties'), client.get('/properties'), client.get('/properties')]);
+  assert.equal(tokenCalls, 1, 'only one /authentication/token call for concurrent expired requests');
+
+  // Rate limit headers tracked and 429 includes status and retryAfter.
+  f.override['/properties'] = () => ({
+    ok: false, status: 429,
+    headers: { get: k => ({ 'content-type': 'application/json', 'x-five-min-limit-remaining': '0', 'x-five-min-limit-resets-in': '42', 'x-request-cost': '5' }[k.toLowerCase()] || null) },
+    json: async () => ({ error: 'Rate limit exceeded' }),
+  });
+  await assert.rejects(client.get('/properties'), e => e.status === 429 && e.retryAfter === 42000 && /42\s*s/.test(e.message));
+  assert.equal(client.rateLimit.remaining, 0);
+  assert.equal(client.rateLimit.resetsIn, 42);
+
+  // checkDeleted: true triggers the deletion check right away without waiting 24h.
+  delete f.override['/properties'];
+  f.bookings.push(f.stay(1, day(5), day(8)), f.stay(2, day(10), day(12)));
+  await syncBeds24(db, client);
+  f.bookings.shift();
+  const res = await syncBeds24(db, client, { checkDeleted: true });
+  assert.equal(res.deleted, 1);
+  assert.equal(status(db, 1), 'deleted');
+});

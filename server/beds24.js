@@ -7,10 +7,13 @@ const BASE = process.env.BEDS24_BASE || 'https://beds24.com/api/v2';
 const SYNC_MARKS = ['last_sync', 'messages_synced', 'last_full_check'];
 
 export class Beds24Client {
+  #tokenPromise = null;
+
   constructor(db, fetchImpl = fetch, { timeoutMs = 30000 } = {}) {
     this.db = db;
     this.fetch = fetchImpl;
     this.timeoutMs = timeoutMs;
+    this.rateLimit = null;
   }
 
   get connected() { return !!getSetting(this.db, 'beds24_refresh_token'); }
@@ -63,29 +66,56 @@ export class Beds24Client {
     setSetting(this.db, 'beds24_token_exp', Date.now() + (expiresIn - 300) * 1000);
   }
 
-  async #token(force = false) {
+  async #token(force = false, staleToken = null) {
     const cached = getSetting(this.db, 'beds24_token');
     if (!force && cached && Number(getSetting(this.db, 'beds24_token_exp')) > Date.now()) return cached;
+    // Another concurrent call already refreshed past the token that got a 401.
+    if (force && staleToken && cached && cached !== staleToken && Number(getSetting(this.db, 'beds24_token_exp')) > Date.now()) return cached;
+    if (this.#tokenPromise) return this.#tokenPromise;
     const refresh = getSetting(this.db, 'beds24_refresh_token');
     if (!refresh) throw Object.assign(new Error('Not connected to Beds24'), { status: 400 });
-    const res = await this.#call(`${BASE}/authentication/token`, { headers: { refreshToken: refresh } });
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok || !body.token) throw new Error(body.error || `Beds24 token refresh failed (${res.status})`);
-    this.#cacheToken(body.token, body.expiresIn);
-    return body.token;
+    this.#tokenPromise = (async () => {
+      const res = await this.#call(`${BASE}/authentication/token`, { headers: { refreshToken: refresh } });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok || !body.token) throw new Error(body.error || `Beds24 token refresh failed (${res.status})`);
+      this.#cacheToken(body.token, body.expiresIn);
+      return body.token;
+    })();
+    try { return await this.#tokenPromise; }
+    finally { this.#tokenPromise = null; }
   }
 
-  async #request(method, path, { query = {}, body } = {}, retried = false) {
+  #recordRateLimit(res) {
+    const rem = res.headers?.get?.('x-five-min-limit-remaining');
+    const reset = res.headers?.get?.('x-five-min-limit-resets-in');
+    const cost = res.headers?.get?.('x-request-cost');
+    if (rem != null || reset != null || cost != null) {
+      this.rateLimit = {
+        remaining: rem != null ? Number(rem) : null,
+        resetsIn: reset != null ? Number(reset) : null,
+        cost: cost != null ? Number(cost) : null,
+        at: Date.now(),
+      };
+    }
+  }
+
+  async #request(method, path, { query = {}, body } = {}, retried = false, staleToken = null) {
     const url = new URL(BASE + path);
     for (const [k, v] of Object.entries(query)) {
       if (v == null) continue;
       if (Array.isArray(v)) v.forEach(x => url.searchParams.append(k, x)); else url.searchParams.set(k, v);
     }
-    const headers = { token: await this.#token(retried) };
+    const token = await this.#token(retried, staleToken);
+    const headers = { token };
     if (body !== undefined) headers['content-type'] = 'application/json';
     const res = await this.#call(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
-    if (res.status === 401 && !retried) return this.#request(method, path, { query, body }, true);
-    if (res.status === 429) throw new Error('Beds24 rate limit hit - try again in a few minutes');
+    this.#recordRateLimit(res);
+    if (res.status === 401 && !retried) return this.#request(method, path, { query, body }, true, token);
+    if (res.status === 429) {
+      const reset = Number(res.headers?.get?.('x-five-min-limit-resets-in') || res.headers?.get?.('retry-after') || 0);
+      const wait = reset > 0 ? `try again in ${Math.ceil(reset)} s` : 'try again in a few minutes';
+      throw Object.assign(new Error(`Beds24 rate limit hit - ${wait}`), { status: 429, retryAfter: reset > 0 ? reset * 1000 : null });
+    }
     const json = await res.json().catch(() => undefined);
     if (res.status === 403) {
       throw Object.assign(new Error(json?.error || 'Beds24 refused this: the invite code doesn\'t have permission for it.'), { status: 403 });

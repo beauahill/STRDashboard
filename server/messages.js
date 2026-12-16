@@ -59,7 +59,10 @@ export function thread(db, bookingId) {
   if (!booking && !messages.length) throw Object.assign(new Error('Conversation not found.'), { status: 404 });
   const door = doorCodesFor(db, [bookingId])[bookingId] || null;
   const vars = templateVars(db, booking, door);
-  return { bookingId, booking: booking && { ...booking, phone: undefined, email: undefined }, messages, door, vars, canReply: !!booking && booking.id > 0 && booking.source === 'beds24' };
+  // Beds24's messaging API only relays to OTA channels; Direct/Other bookings need guest contact details to email or text them.
+  const directContact = booking && !['Airbnb', 'Booking.com', 'VRBO'].includes(booking.channel);
+  return { bookingId, booking: booking && { ...booking, phone: directContact ? booking.phone : undefined, email: directContact ? booking.email : undefined },
+    messages, door, vars, canReply: !!booking && booking.id > 0 && booking.source === 'beds24' };
 }
 
 const fmtLong = d => d ? new Date(d + 'T00:00:00Z').toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', timeZone: 'UTC' }) : '';

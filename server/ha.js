@@ -404,7 +404,8 @@ export async function runClimate(db, c, now = Date.now(), { force = false, prope
     if (!cfg.enabled || (propertyId && pid !== propertyId)) continue;
     const ph = climatePhase(cfg, occupancy(db, pid, now), now);
     const target = ph.phase === 'occupied' ? { heat: cfg.occupiedHeat, cool: cfg.occupiedCool } : { heat: cfg.vacantHeat, cool: cfg.vacantCool };
-    const label = ph.phase === 'occupied' ? `Guest stay (${ph.stay.guest_name || 'guest'}, checking in ${new Date(ph.stay.checkInAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })})` : 'No guests (eco)';
+    const tz = doorSettings(db).tz;
+    const label = ph.phase === 'occupied' ? `Guest stay (${ph.stay.guest_name || 'guest'}, checking in ${new Date(ph.stay.checkInAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: tz })})` : 'No guests (eco)';
     for (const id of cfg.thermostats) {
       const l = last[id] || {};
       if (!force && l.key === ph.key) continue;
@@ -445,13 +446,14 @@ export async function freezeProtect(db, c, now = Date.now(), skip = new Set()) {
         continue;
       }
       try {
-        const range = row.state === 'heat_cool' || row.state === 'auto';
+        const range = (row.state === 'heat_cool' || row.state === 'auto') && 'target_temp_low' in row.attributes;
         if (row.state !== 'heat' && !range) await c.call('climate', 'set_hvac_mode', { entity_id: id, hvac_mode: 'heat' });
+        const conv = f => clamp(fromF(f, s.unit), num(row.attributes.min_temp), num(row.attributes.max_temp));
         // Range modes take a low and high setpoint, not a single temperature.
         if (range) {
           const high = Math.max(toF(num(row.attributes.target_temp_high), s.unit) ?? 0, cfg.freezeFloor + 10);
-          await c.call('climate', 'set_temperature', { entity_id: id, target_temp_low: fromF(cfg.freezeFloor, s.unit), target_temp_high: fromF(high, s.unit) });
-        } else await c.call('climate', 'set_temperature', { entity_id: id, temperature: fromF(cfg.freezeFloor, s.unit) });
+          await c.call('climate', 'set_temperature', { entity_id: id, target_temp_low: conv(cfg.freezeFloor), target_temp_high: conv(high) });
+        } else await c.call('climate', 'set_temperature', { entity_id: id, temperature: conv(cfg.freezeFloor) });
         logAction(db, now, id, 'freeze', `Freeze protection: the house was at ${cur}°F, so the heat was set to ${cfg.freezeFloor}°F`, true, true);
         recent[id] = { at: now };
       } catch (e) {

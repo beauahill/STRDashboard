@@ -83,6 +83,7 @@ test('reads a Guesty export and summarizes it', () => {
   assert.equal(summary.last, '2025-09-22');
   const pat = bookings.find(b => b.guest_name === 'Pat Doe');
   assert.equal(pat.price, 550, 'accommodation + cleaning');
+  assert.equal(pat.cleaning_fee, 100, 'cleaning fee tracked separately for pricing suggestions');
   assert.equal(pat.payout, 520);
   assert.equal(pat.nights, 3);
   assert.equal(pat.channel_ref, 'HMAAAA1');

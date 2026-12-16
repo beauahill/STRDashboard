@@ -127,8 +127,9 @@ export function readGuestyExport(text) {
       guest_name: r['GUEST'] || null, email: r["GUEST'S EMAIL"] || null,
       adults, children: (parseInt(r['NUMBER OF CHILDREN']) || 0) + (parseInt(r['NUMBER OF INFANTS']) || 0),
       // Revenue = what the guest paid for the stay before taxes and channel fees, matching how
-      // nightly rate + cleaning is usually reported. Payout (what reached you) is kept alongside.
+      // nightly rate + cleaning is usually reported. Payout (what reached you) and cleaning fee are kept alongside.
       price: fare != null || cleaning != null ? (fare || 0) + (cleaning || 0) : (payout || 0),
+      cleaning_fee: cleaning,
       payout, currency: r['CURRENCY'] || null,
       channel_ref: r['CHANNEL RESERVATION ID'] || code,
       booked_at: parseDate(r['BOOKING DATE'] || r['CREATION DATE - CHANNEL'] || r['CREATION DATE'], dayFirst),
@@ -151,7 +152,7 @@ export function importGuesty(db, bookings, mapping = {}) {
   const target = {};
   const nextId = table => Math.min(0, db.prepare(`SELECT MIN(id) m FROM ${table}`).get().m ?? 0) - 1;
   const cols = ['id', 'property_id', 'room_id', 'status', 'channel', 'arrival', 'departure', 'nights', 'guest_name', 'email',
-    'adults', 'children', 'price', 'payout', 'currency', 'channel_ref', 'booked_at', 'source'];
+    'adults', 'children', 'price', 'cleaning_fee', 'payout', 'currency', 'channel_ref', 'booked_at', 'source'];
   const insert = db.prepare(`INSERT OR REPLACE INTO bookings(${cols}) VALUES(${cols.map(() => '?')})`);
 
   db.exec('BEGIN');
