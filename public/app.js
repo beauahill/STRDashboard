@@ -75,7 +75,11 @@ function showLogin() {
   clearInterval(pageTimer); pageTimer = null;   // a poll would redraw the form under a half-typed password
   banner('');                                   // "Working…" from a change that hit the expired session
   document.body.classList.add('signed-out');
-  view.innerHTML = `<form class="card stack login"><h3>Sign in</h3><input type="password" name="password" placeholder="Password" autofocus><button class="primary">Sign in</button><div class="sub" id="lerr"></div></form>`;
+  view.innerHTML = `<form class="card stack login">
+    <div class="login-brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"/></svg></span><h2>STR Dashboard</h2></div>
+    <div class="sub">Enter your dashboard password to continue.</div>
+    <input type="password" name="password" placeholder="Password" autocomplete="current-password" autofocus>
+    <button class="primary">Sign in</button><div class="sub bad" id="lerr"></div></form>`;
   view.querySelector('form').onsubmit = async e => {
     e.preventDefault();
     try { await api('/login', { method: 'POST', body: { password: e.target.password.value } }); boot(); }
@@ -84,49 +88,122 @@ function showLogin() {
 }
 
 let doorInfo = {};
+const KEY_SVG = '<svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>';
 const doorBadge = b => {
   const d = doorInfo[b.id];
   if (!d) return '';
-  const bad = d.perLock.filter(l => !['set', 'scheduled'].includes(l.state));
-  return ` <span class="code ${d.ok ? '' : 'bad'}" title="${esc(d.perLock.map(l => `${l.lock}: ${l.label}`).join('\n'))}">🔑 ${esc(d.code)}${d.ok ? '' : ' ⚠'}</span>`;
+  return ` <span class="code ${d.ok ? '' : 'bad'}" title="${esc(d.perLock.map(l => `${l.lock}: ${l.label}`).join('\n'))}">${KEY_SVG}${esc(d.code)}${d.ok ? '' : ' ⚠'}</span>`;
 };
-const personRow = b => `<li><span>${esc(b.guest_name || 'Guest')} ${tag(b.channel)}${doorBadge(b)}<br><span class="sub">${esc(b.property_name)} · ${esc(b.room_name)}</span></span><span class="sub">${fmtDate(b.arrival)} → ${fmtDate(b.departure)}</span></li>`;
-const listCard = (title, rows) => `<div class="card"><h3>${title} (${rows.length})</h3>${rows.length ? `<ul class="list">${rows.map(personRow).join('')}</ul>` : '<div class="empty">None</div>'}</div>`;
-const kpi = (title, big, sub) => `<div class="card"><h3>${title}</h3><div class="big">${big}</div><div class="sub">${sub}</div></div>`;
+const stayRow = (b, turnoverIds) => `<div class="stay-row">
+  <div class="stay-main">
+    <div class="stay-top"><span class="stay-guest">${esc(b.guest_name || 'Guest')}</span>${tag(b.channel)}${doorBadge(b)}${turnoverIds?.has(b.id) ? '<span class="chip pending">Same-day</span>' : ''}</div>
+    <div class="sub">${esc(b.property_name)} · ${esc(b.room_name)}${(b.adults || 0) + (b.children || 0) ? ` · ${(b.adults || 0) + (b.children || 0)} guest${(b.adults || 0) + (b.children || 0) === 1 ? '' : 's'}` : ''}</div>
+  </div>
+  <div class="stay-dates"><b>${fmtDate(b.arrival)} → ${fmtDate(b.departure)}</b><span class="sub">${b.nights ? `${b.nights}n` : ''}${b.price ? ` · ${money(b.price)}` : ''}</span></div>
+</div>`;
+const kpi = (title, big, sub, bar = null) => `<div class="card"><div class="kpi-top"><h3>${title}</h3></div><div class="big">${big}</div>${bar != null ? `<div class="kpi-bar"><i style="width:${Math.max(0, Math.min(100, Math.round(bar * 100)))}%"></i></div>` : ''}<div class="sub">${sub}</div></div>`;
 
 async function dashboard() {
   const s = await api('/summary?' + q());
   doorInfo = s.doors || {};
+  const today = todayISO();
+  const curMonth = today.slice(0, 7);
+  const todayLong = new Date(today + 'T00:00:00Z').toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric', timeZone: 'UTC' });
   const max = Math.max(...s.months.map(m => m.revenue), 1);
   const ch = Object.entries(s.thisMonth.byChannel).sort((a, b) => b[1].revenue - a[1].revenue);
-  view.innerHTML = `
-    ${s.automationIssues?.length ? `<div class="notice bad-notice"><b>Automated messages need attention</b> <a href="#/automations">Open Automations</a><ul>${s.automationIssues.map(i =>
-      `<li>${esc(i.automation)} to ${esc(i.guest_name || 'a guest')}: ${esc(i.error || i.status)}</li>`).join('')}</ul></div>` : ''}
-    ${s.doorAlerts?.length ? `<div class="notice bad-notice"><b>Door codes need attention</b> <a href="#/locks">Open Locks</a><ul>${s.doorAlerts.map(a =>
-      `<li>${esc(a.guest || 'Guest')} arriving ${fmtDate(a.arrival)}: ${esc(a.problem)}</li>`).join('')}</ul></div>`
-      : s.doorError ? `<div class="notice bad-notice"><b>Door lock sync is failing</b> <a href="#/locks">Open Locks</a><div class="sub">${esc(s.doorError)}</div></div>` : ''}
-    <div class="grid">
-      ${kpi('Occupancy · this month', pct(s.thisMonth.occupancy), `${s.thisMonth.nights} of ${s.thisMonth.available} nights`)}
-      ${kpi('Revenue · this month', money(s.thisMonth.revenue), `ADR ${money(s.thisMonth.adr)} · RevPAR ${money(s.thisMonth.revpar)}`)}
-      ${kpi('Next 30 days', pct(s.next30.occupancy), `${money(s.next30.revenue)} on the books`)}
-      ${kpi('Last 30 days', pct(s.last30.occupancy), money(s.last30.revenue))}
-      ${s.pending ? kpi('Pending requests', s.pending, 'Need a response') : ''}
-      ${status.unreadMessages ? `<a class="card kpi-link" href="#/inbox"><h3>Unread messages</h3><div class="big">${status.unreadMessages}</div><div class="sub">Open the inbox →</div></a>` : ''}
+  const chTotal = ch.reduce((a, [, v]) => a + v.revenue, 0) || 1;
+  const turnoverIds = new Set((s.turnovers || []).map(b => b.id));
+  const summaryParts = [
+    s.arrivals.length && `${s.arrivals.length} arrival${s.arrivals.length === 1 ? '' : 's'} today`,
+    s.departures.length && `${s.departures.length} checkout${s.departures.length === 1 ? '' : 's'} today`,
+    s.turnovers.length && `${s.turnovers.length} same-day turnover${s.turnovers.length === 1 ? '' : 's'}`,
+    status.unreadMessages && `${status.unreadMessages} unread message${status.unreadMessages === 1 ? '' : 's'}`,
+  ].filter(Boolean);
+  const sections = [
+    ['Arriving today', s.arrivals],
+    ['Departing today', s.departures],
+    ['In house', s.inHouse],
+    ['Upcoming · next 14 days', s.upcoming],
+  ].filter(([, rows]) => rows.length);
+  const curM = s.months.find(m => m.month === curMonth) || s.months.at(-1);
+  const monthFull = ym => new Date(ym + '-01T00:00:00Z').toLocaleDateString(undefined, { month: 'long', year: 'numeric', timeZone: 'UTC' });
+  const homeAlert = s.home && (s.home.alerts.length > 0 || !!s.home.error);
+
+  const revCard = `<div class="card">
+    <div class="card-head">
+      <div><h3>Revenue by month</h3><div class="sub tnum" id="barreadout">${curM ? `${esc(monthFull(curM.month))}: ${money(curM.revenue)} · ${pct(curM.occupancy)} occ (${curM.future ? 'forecast' : 'actual'})` : 'Hover a bar for details'}</div></div>
+      <div class="bar-legend"><span><i class="bar-sw"></i>Actual</span><span><i class="bar-sw future"></i>Forecast</span></div>
     </div>
-    <div class="cols">
-      ${listCard('Arriving today', s.arrivals)}${listCard('Departing today', s.departures)}
-      ${listCard('In house', s.inHouse)}${listCard('Arrivals · next 14 days', s.upcoming)}
-      <div class="card"><h3>Same-day turnovers (${s.turnovers.length})</h3>${s.turnovers.length ? `<ul class="list">${s.turnovers.map(personRow).join('')}</ul>` : '<div class="empty">None today</div>'}</div>
-      <div class="card"><h3>Revenue by month (faded = forecast)</h3><div class="bars">${s.months.map(m =>
-        `<div class="bar ${m.future ? 'future' : ''}" title="${m.month}: ${money(m.revenue)}, ${pct(m.occupancy)} occ"><i style="height:${(m.revenue / max) * 100}%"></i>${m.month.slice(5)}</div>`).join('')}</div></div>
-      ${s.home ? `<a class="card kpi-link home-card" href="#/home"><h3>Smart home</h3>${s.home.alerts.length ? `<ul class="list bad">${s.home.alerts.map(a => `<li>${esc(a)}</li>`).join('')}</ul>` : '<div class="ok sub">No alerts</div>'}
-        ${s.home.error ? `<div class="sub bad">${esc(s.home.error)}</div>` : ''}
-        <ul class="list">${s.home.thermostats.map(t => `<li><span>${esc(t.name)}</span><span>${t.current != null ? Math.round(t.current) + '°F' : '—'} <span class="sub">set ${t.target != null ? Math.round(t.target) + '°' : t.low != null ? `${Math.round(t.low)}–${Math.round(t.high)}°` : esc(t.state)}</span></span></li>`).join('')}
-        ${s.home.temps.map(t => `<li><span>${esc(t.name)}</span><span>${t.value != null ? Math.round(t.value) + '°F' : '—'}</span></li>`).join('')}
-        ${s.home.locks.map(l => `<li><span>${esc(l.name)}</span><span class="chip ${l.state === 'locked' ? 'set' : 'error'}">${esc(l.state || '—')}</span></li>`).join('')}</ul></a>` : ''}
-      <div class="card"><h3>This month by channel</h3>${ch.length ? `<ul class="list">${ch.map(([c, v]) =>
-        `<li><span>${tag(c)}</span><span>${money(v.revenue)} <span class="sub">· ${v.nights} nights</span></span></li>`).join('')}</ul>` : '<div class="empty">No bookings</div>'}</div>
+    <div class="bars">${s.months.map((m, idx) =>
+      `<button type="button" class="bar ${m.future ? 'future' : ''}" data-midx="${idx}" title="${esc(`${monthFull(m.month)}: ${money(m.revenue)}, ${pct(m.occupancy)} occ`)}"><span class="bval">${m.revenue >= 1000 ? `$${(m.revenue / 1000).toFixed(1)}k` : money(m.revenue)}</span><i style="height:${Math.max(2, (m.revenue / max) * 100)}%"></i></button>`).join('')}</div>
+    <div class="bar-labels">${s.months.map(m => `<span class="${m.month === curMonth ? 'cur' : ''}">${MONTHS[+m.month.slice(5) - 1] || m.month.slice(5)}</span>`).join('')}</div>
+  </div>`;
+  const chCard = `<div class="card">
+    <div class="card-head"><h3>This month by channel</h3><span class="sub tnum">${money(s.thisMonth.revenue)}</span></div>
+    ${ch.length ? `<div class="ch-mix">${ch.map(([c, v]) => {
+      const share = Math.round((v.revenue / chTotal) * 100);
+      return `<div><div class="ch-row-top"><span>${tag(c)}</span><span><b>${money(v.revenue)}</b> <span class="sub">· ${v.nights}n (${share}%)</span></span></div><div class="ch-track"><i class="${esc(c)}" style="width:${share}%"></i></div></div>`;
+    }).join('')}</div>` : '<div class="empty">No bookings this month.</div>'}
+  </div>`;
+
+  view.innerHTML = `
+    <div class="dash-head">
+      <div><h1>${esc(todayLong)}</h1><div class="sub">${summaryParts.length ? esc(summaryParts.join(' · ')) : 'Quiet day · All caught up'}</div></div>
+      <div class="dash-actions">
+        ${status.unreadMessages ? `<a class="qbtn" href="#/inbox"><span class="sdot bad"></span>${status.unreadMessages} unread message${status.unreadMessages === 1 ? '' : 's'}</a>` : ''}
+        <a class="qbtn" href="#/calendar">Calendar</a>
+        <a class="qbtn primary" href="#/pricing">Pricing</a>
+      </div>
+    </div>
+    ${s.automationIssues?.length ? `<div class="notice bad-notice"><b>Automated messages need attention</b> · <a href="#/automations">Open Automations</a><ul>${s.automationIssues.map(i =>
+      `<li>${esc(i.automation)} to ${esc(i.guest_name || 'a guest')}: ${esc(i.error || i.status)}</li>`).join('')}</ul></div>` : ''}
+    ${s.doorAlerts?.length ? `<div class="notice bad-notice"><b>Door codes need attention</b> · <a href="#/locks">Open Locks</a><ul>${s.doorAlerts.map(a =>
+      `<li>${esc(a.guest || 'Guest')} arriving ${fmtDate(a.arrival)}: ${esc(a.problem)}</li>`).join('')}</ul></div>`
+      : s.doorError ? `<div class="notice bad-notice"><b>Door lock sync is failing</b> · <a href="#/locks">Open Locks</a><div class="sub">${esc(s.doorError)}</div></div>` : ''}
+    <div class="grid">
+      ${kpi('Occupancy · this month', pct(s.thisMonth.occupancy), `${s.thisMonth.nights} of ${s.thisMonth.available} nights booked`, s.thisMonth.occupancy)}
+      ${kpi('Revenue · this month', money(s.thisMonth.revenue), `ADR ${money(s.thisMonth.adr)} · RevPAR ${money(s.thisMonth.revpar)}`)}
+      ${kpi('Next 30 days', pct(s.next30.occupancy), `${money(s.next30.revenue)} on the books`, s.next30.occupancy)}
+      ${kpi('Last 30 days', money(s.last30.revenue), `${pct(s.last30.occupancy)} occupancy`)}
+      ${s.pending ? kpi('Pending requests', s.pending, 'Need a response') : ''}
+      ${status.unreadMessages ? `<a class="card kpi-link unread-card" href="#/inbox"><div class="kpi-top"><h3>Unread messages</h3></div><div class="big">${status.unreadMessages}</div><div class="sub">Open the inbox →</div></a>` : ''}
+    </div>
+    <div class="dash-grid">
+      <div class="dash-col">
+        <div class="card">
+          <div class="card-head">
+            <div><h3>Today &amp; upcoming stays</h3><div class="sub">${s.arrivals.length} arriving · ${s.departures.length} departing · ${s.inHouse.length} in house</div></div>
+            ${s.turnovers.length ? `<span class="chip pending">${s.turnovers.length} same-day turnover${s.turnovers.length === 1 ? '' : 's'}</span>` : ''}
+          </div>
+          ${sections.length ? sections.map(([label, rows]) => `<div class="stay-sec"><div class="stay-label">${label} (${rows.length})</div>${rows.map(b => stayRow(b, turnoverIds)).join('')}</div>`).join('')
+            : '<div class="empty">No stays in house or arriving in the next 14 days.</div>'}
+        </div>
+        ${s.home ? revCard : ''}
+      </div>
+      <div class="dash-col">
+        ${s.home ? `<a class="card home-card ${homeAlert ? 'has-alert' : ''}" href="#/home">
+          <div class="card-head">
+            <div><h3>Smart home</h3></div>
+            <span class="chip ${homeAlert ? 'error' : 'set'}">${s.home.alerts.length ? `${s.home.alerts.length} alert${s.home.alerts.length === 1 ? '' : 's'}` : s.home.error ? 'Offline' : 'All clear'}</span>
+          </div>
+          ${s.home.alerts.length ? `<ul class="list bad" style="margin-bottom:10px">${s.home.alerts.map(a => `<li>${esc(a)}</li>`).join('')}</ul>` : ''}
+          ${s.home.error ? `<div class="sub bad" style="margin-bottom:8px">${esc(s.home.error)}</div>` : ''}
+          ${s.home.thermostats.map(t => `<div class="home-therm"><div><b>${esc(t.name)}</b><div class="sub">${esc(t.state || '—')}</div></div><div class="temp">${t.current != null ? Math.round(t.current) + '°F' : '—'}<div class="sub">set ${t.target != null ? Math.round(t.target) + '°' : t.low != null ? `${Math.round(t.low)}–${Math.round(t.high)}°` : esc(t.state || '—')}</div></div></div>`).join('')}
+          ${s.home.locks.length || s.home.temps.length ? `<div class="home-tiles">
+            ${s.home.locks.map(l => `<div class="home-tile"><div class="sub">${esc(l.name)}</div><div class="ht-val"><span class="${l.state === 'locked' ? 'ok' : 'bad'}">${esc(l.state === 'locked' ? 'Locked' : l.state || '—')}</span></div></div>`).join('')}
+            ${s.home.temps.map(t => `<div class="home-tile"><div class="sub">${esc(t.name)}</div><div class="ht-val">${t.value != null ? Math.round(t.value) + '°F' : '—'}</div></div>`).join('')}
+          </div>` : ''}
+        </a>` : ''}
+        ${chCard}
+        ${s.home ? '' : revCard}
+      </div>
     </div>`;
+
+  view.querySelectorAll('.bar[data-midx]').forEach(el => {
+    const m = s.months[+el.dataset.midx];
+    const show = () => { const out = $('#barreadout'); if (out && m) out.textContent = `${monthFull(m.month)}: ${money(m.revenue)} · ${pct(m.occupancy)} occ (${m.future ? 'forecast' : 'actual'})`; };
+    el.onpointerenter = show; el.onfocus = show; el.onclick = show;
+  });
 }
 
 // ---------- Calendar: month grid, bookings as bars across the nights they occupy ----------
@@ -361,7 +438,7 @@ async function settingsView() {
     if (!file) return;
     const csv = await file.text();
     try { renderGuestyPreview(csv, await api('/import/guesty/preview', { method: 'POST', body: { csv } })); }
-    catch (err) { $('#gprev').innerHTML = `<div class="sub" style="color:#b91c1c">${esc(err.message)}</div>`; }
+    catch (err) { $('#gprev').innerHTML = `<div class="sub bad">${esc(err.message)}</div>`; }
   };
 }
 
@@ -2174,6 +2251,14 @@ async function boot(keepProp) {
     status = await api('/status');
     document.body.classList.remove('signed-out');
     setUnread(status.unreadMessages || 0);
+    if ($('#syncage')) {
+      $('#syncage').textContent = status.demo ? 'Demo data' : status.lastSync ? `Synced ${timeAgo(status.lastSync)}` : status.connected ? 'Connected' : '';
+    }
+    if ($('#sidefoot')) {
+      const parts = [status.connected ? 'Beds24' : status.demo ? 'Demo' : null, status.home ? 'Smart home' : null, status.ai ? 'AI' : null].filter(Boolean);
+      $('#sidefoot').hidden = !parts.length;
+      $('#sidefoot').innerHTML = `<span class="sdot ${status.lastSyncError ? 'warn' : ''}"></span><span>${esc(parts.join(' · '))}</span>`;
+    }
     const cur = prop();
     const props = await api('/properties');
     $('#prop').innerHTML = '<option value="">All properties</option>' + props.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join('');
@@ -2188,6 +2273,14 @@ async function boot(keepProp) {
 // A request that fails in a handler with no catch of its own (a ‹ › tap while offline) still gets the banner; being
 // signed out or having moved on are not errors.
 window.onunhandledrejection = e => { const m = e.reason?.message; if (!m) return; if (m === 'login' || m === 'stale') e.preventDefault(); else banner(m, true); };
+
+// Light / dark theme switcher (persisted in localStorage; defaults to OS preference).
+if ($('#themebtn')) $('#themebtn').onclick = () => {
+  const cur = document.documentElement.dataset.theme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+  const next = cur === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem('str_theme', next); } catch {}
+};
 
 // Phone menu: the sidebar slides in; it closes on navigation, the backdrop, or Escape.
 function setMenu(open) {
