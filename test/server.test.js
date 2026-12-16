@@ -96,6 +96,56 @@ test('shuts down cleanly on SIGTERM', async () => {
   assert.equal(await s.exited, 0);
 });
 
+test('SIGTERM does not wait on a connection that was opened and never used', async () => {
+  const s = start({ DB_PATH: join(tmp(), 'db.sqlite') });
+  await s.ready;
+  // Browsers open spare connections ahead of time; one of those must not hold the shutdown for seconds.
+  const spare = connect(Number(new URL(s.url('/')).port), '127.0.0.1');
+  spare.on('error', () => {});
+  await new Promise(ok => spare.once('connect', ok));
+  assert.equal((await fetch(s.url('/healthz'))).status, 200);
+  const t0 = performance.now();
+  s.child.kill('SIGTERM');
+  assert.equal(await s.exited, 0);
+  assert.ok(performance.now() - t0 < 3000, `took ${Math.round(performance.now() - t0)} ms`);
+  spare.destroy();
+});
+
+test('Railway: the login guard counts visitors by X-Real-IP, not by a proxy hop they all share', async t => {
+  const s = start({ RAILWAY_PROJECT_ID: 'x', APP_PASSWORD: 'correct horse battery', RAILWAY_VOLUME_MOUNT_PATH: tmp() });
+  t.after(() => s.child.kill());
+  await s.ready;
+  // Every request arrives with the same last X-Forwarded-For hop (an internal proxy); X-Real-IP is the visitor.
+  const login = (password, realIp) => fetch(s.url('/api/login'), {
+    method: 'POST', headers: { ...JSON_H, 'x-forwarded-for': `${realIp.split(',')[0]}, 100.64.0.2`, 'x-real-ip': realIp }, body: JSON.stringify({ password }) });
+  for (let i = 0; i < 10; i++) assert.equal((await login('nope', '203.0.113.9')).status, 401);
+  assert.equal((await login('correct horse battery', '203.0.113.9')).status, 429, 'the guesser is stopped');
+  assert.equal((await login('correct horse battery', '198.51.100.7')).status, 200, 'the owner, elsewhere, is not');
+  // A value the visitor sends along arrives in front of the edge's own; only the last one counts.
+  for (let i = 0; i < 10; i++) assert.equal((await login('nope', `9.9.9.${i}, 203.0.113.50`)).status, 401);
+  assert.equal((await login('correct horse battery', '8.8.8.8, 203.0.113.50')).status, 429, 'claiming other addresses buys no extra attempts');
+});
+
+test('the bookings list says when it was cut off at 500', async t => {
+  const { openDb } = await import('../server/db.js');
+  const path = join(tmp(), 'db.sqlite');
+  const db = openDb(path);
+  db.exec("INSERT INTO properties(id,name) VALUES(1,'House'); INSERT INTO rooms(id,property_id,name) VALUES(10,1,'House')");
+  const add = db.prepare("INSERT INTO bookings(id,property_id,room_id,status,channel,arrival,departure,nights) VALUES(?,1,10,?,'Airbnb','2026-01-01','2026-01-02',1)");
+  for (let i = 1; i <= 501; i++) add.run(i, i > 499 ? 'cancelled' : 'confirmed');
+  db.close();
+  const s = start({ APP_PASSWORD: 'pw', DB_PATH: path });
+  t.after(() => s.child.kill());
+  await s.ready;
+  const sid = (await fetch(s.url('/api/login'), { method: 'POST', headers: JSON_H, body: '{"password":"pw"}' })).headers.get('set-cookie').split(';')[0];
+  const all = await fetch(s.url('/api/bookings'), { headers: { cookie: sid } });
+  assert.equal(all.headers.get('x-truncated'), '1');
+  assert.equal((await all.json()).length, 500);
+  const some = await fetch(s.url('/api/bookings?status=confirmed'), { headers: { cookie: sid } });
+  assert.equal(some.headers.get('x-truncated'), null);
+  assert.equal((await some.json()).length, 499);
+});
+
 function fakeBeds24() {
   const srv = createServer((req, res) => {
     const u = new URL(req.url, 'http://x');
@@ -176,6 +226,9 @@ test('Guesty import endpoints: preview, import, bad file, remove', async t => {
   const status = await (await fetch(s.url('/api/status'), { headers: { cookie: sid } })).json();
   assert.equal(status.guestyImported, 1);
   assert.equal(status.empty, false);
+  const get = async p => (await fetch(s.url(p), { headers: { cookie: sid } })).json();
+  assert.equal((await get('/api/properties')).length, 1, 'the history sits in a placeholder property');
+  assert.deepEqual((await get('/api/automations')).properties, [], 'which is not a place to send guest messages for');
 
   assert.deepEqual((await call('/api/import/guesty/remove', {})).json, { removed: 1 });
   const big = await call('/api/import/guesty/preview', { csv: 'x'.repeat(31e6) });
@@ -730,6 +783,9 @@ test('Direct booking site: hidden until switched on, preview for the owner, live
   const byDomain = await fetch(s.url('/'), { headers: { 'x-forwarded-host': 'book.example.com' } });
   assert.match(await byDomain.text(), /Best price here/, 'the custom domain opens the site');
   assert.match(await (await fetch(s.url('/'))).text(), /STR Dashboard/, 'the app itself is unchanged on its own address');
+  const linksWork = async host => (await (await fetch(s.url('/api/notify'), { headers: { cookie: sid, 'x-forwarded-host': host } })).json()).linksWork;
+  assert.equal(await linksWork('book.example.com'), false, 'the booking site\'s domain is not remembered as the dashboard\'s address');
+  assert.equal(await linksWork('dash.example.com'), true);
 });
 
 test('Guidebook over HTTP: private link, online check-in for direct guests, ID only for the signed-in owner', async t => {
@@ -768,7 +824,8 @@ test('Guidebook over HTTP: private link, online check-in for direct guests, ID o
 });
 
 test('Money over HTTP: profit and loss, expenses with receipts (owner only), payouts, tax', async t => {
-  const s = start({ APP_PASSWORD: 'pw', DB_PATH: join(tmp(), 'db.sqlite') });
+  const dbPath = join(tmp(), 'db.sqlite');
+  const s = start({ APP_PASSWORD: 'pw', DB_PATH: dbPath });
   t.after(() => s.child.kill());
   await s.ready;
   const sid = (await fetch(s.url('/api/login'), { method: 'POST', headers: JSON_H, body: '{"password":"pw"}' })).headers.get('set-cookie').split(';')[0];
@@ -784,7 +841,21 @@ test('Money over HTTP: profit and loss, expenses with receipts (owner only), pay
   const after = (await call(`/api/money?year=${year}`)).json;
   assert.equal(after.pnl.months[0].expenses - before.pnl.months[0].expenses, 120.5);
   assert.equal((await fetch(s.url(`/api/money/receipt?id=${add.json.id}`))).status, 401, 'receipts are never public');
-  assert.equal((await fetch(s.url(`/api/money/receipt?id=${add.json.id}`), { headers: { cookie: sid } })).headers.get('content-type'), 'image/png');
+  const receipt = () => fetch(s.url(`/api/money/receipt?id=${add.json.id}`), { headers: { cookie: sid } });
+  const shown = await receipt();
+  assert.equal(shown.headers.get('content-type'), 'image/png');
+  assert.equal(shown.headers.get('content-disposition'), 'inline');
+  assert.match(shown.headers.get('content-security-policy'), /^sandbox;/, 'a stored upload can never act as a page of the app');
+  assert.equal(shown.headers.get('x-content-type-options'), 'nosniff');
+  // Should a row ever hold a type the upload form refuses (a restored or hand-edited database), it downloads.
+  const { DatabaseSync } = await import('node:sqlite');
+  const raw = new DatabaseSync(dbPath);
+  raw.prepare("UPDATE expenses SET receipt_mime = 'image/svg+xml', receipt_data = ? WHERE id = ?").run(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>'), add.json.id);
+  raw.close();
+  const odd = await receipt();
+  assert.equal(odd.headers.get('content-type'), 'application/octet-stream');
+  assert.equal(odd.headers.get('content-disposition'), 'attachment');
+  assert.match(odd.headers.get('content-security-policy'), /^sandbox;/);
   const p = after.payouts[0];
   assert.ok(p, 'demo checkouts in the last 90 days');
   assert.equal((await call('/api/money/payout', { bookingId: p.id, amount: p.expected })).status, 200);

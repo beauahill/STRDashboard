@@ -1,6 +1,7 @@
 import { addDays, diffDays, iso } from './sync.js';
 
 const ACTIVE = "status IN ('confirmed','new')";
+const ON_BOOKS_AT = "booked_at IS NOT NULL AND booked_at <= ? AND (status IN ('confirmed','new') OR (status = 'cancelled' AND cancelled_at > ?))";
 
 function units(db, propertyId) {
   const row = propertyId
@@ -9,12 +10,15 @@ function units(db, propertyId) {
   return Math.max(1, row.n);   // retired rooms (qty 0) don't count, but there is always one unit to divide by
 }
 
-/** Occupancy / revenue / ADR for [from, to) with revenue prorated per night across the range. */
-export function periodStats(db, from, to, propertyId = null) {
+/**
+ * Occupancy / revenue / ADR for [from, to) with revenue prorated per night across the range. With `bookedBy` (a
+ * timestamp) it is the period as it stood then: stays already booked by that moment and not yet cancelled.
+ */
+export function periodStats(db, from, to, propertyId = null, bookedBy = null) {
   const days = diffDays(from, to);
   const rows = db.prepare(
-    `SELECT * FROM bookings WHERE ${ACTIVE} AND arrival < ? AND departure > ?
-     ${propertyId ? 'AND property_id = ?' : ''}`).all(to, from, ...(propertyId ? [propertyId] : []));
+    `SELECT * FROM bookings WHERE ${bookedBy ? ON_BOOKS_AT : ACTIVE} AND arrival < ? AND departure > ?
+     ${propertyId ? 'AND property_id = ?' : ''}`).all(...(bookedBy ? [bookedBy, bookedBy] : []), to, from, ...(propertyId ? [propertyId] : []));
   let nights = 0, revenue = 0;
   const byChannel = {};
   for (const b of rows) {
@@ -59,7 +63,10 @@ export function summary(db, today = iso(Date.now()), propertyId = null) {
     const m = periodStats(db, monthStart(today, o), monthStart(today, o + 1), propertyId);
     months.push({ month: m.from.slice(0, 7), occupancy: m.occupancy, revenue: m.revenue, adr: m.adr, future: o > 0 });
   }
-  const pending = db.prepare(`SELECT COUNT(*) n FROM bookings b WHERE b.status='request' ${pf}`).get(...args).n;
+  // Requests still waiting for an answer: live Beds24 ones for a stay that hasn't ended. An old one that was never
+  // answered, or a "Reserved" row from the Guesty import, is history, not something to respond to.
+  const pending = db.prepare(`SELECT COUNT(*) n FROM bookings b WHERE b.status='request' AND b.source = 'beds24' AND b.id > 0
+    AND b.departure >= ? ${pf}`).get(today, ...args).n;
 
   return {
     today, arrivals, departures, inHouse, upcoming, turnovers, pending,
@@ -72,16 +79,18 @@ export function summary(db, today = iso(Date.now()), propertyId = null) {
 
 export function calendar(db, start, days, propertyId = null) {
   const end = addDays(start, days);
-  const rooms = db.prepare(
-    `SELECT r.id, r.name, r.property_id, p.name property_name FROM rooms r JOIN properties p ON p.id=r.property_id
+  const listed = db.prepare(
+    `SELECT r.id, r.name, r.property_id, p.name property_name, r.qty FROM rooms r JOIN properties p ON p.id=r.property_id
      ${propertyId ? 'WHERE r.property_id = ?' : ''} ORDER BY p.name, r.name`).all(...(propertyId ? [propertyId] : []));
-  const ids = rooms.map(r => r.id);
-  if (!ids.length) return { start, days, end, rooms, bookings: [], nights: [] };
+  const ids = listed.map(r => r.id);
+  if (!ids.length) return { start, days, end, rooms: [], bookings: [], nights: [] };
   const inRooms = `room_id IN (${ids.map(() => '?').join(',')})`;
   const bookings = db.prepare(
     `SELECT id, room_id, status, channel, arrival, departure, nights, guest_name, adults, children, price, source FROM bookings
      WHERE status IN ('confirmed','new','request','block') AND arrival < ? AND departure > ? AND ${inRooms}
      ORDER BY arrival`).all(end, start, ...ids);
+  // A retired room (qty 0: Beds24 no longer lists it) gets a row only while one of its old stays is in view.
+  const rooms = listed.filter(r => r.qty > 0 || bookings.some(b => b.room_id === r.id)).map(({ qty, ...r }) => r);
   // Nightly price and blocked nights from the Beds24 calendar copy (only exists from today forward).
   const nights = db.prepare(`SELECT room_id, date, price, override = 'blackout' AS blocked FROM calendar_days
      WHERE date >= ? AND date < ? AND ${inRooms}`).all(start, end, ...ids);

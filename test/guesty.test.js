@@ -4,11 +4,12 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { openDb } from '../server/db.js';
+import { openDb, getSetting, setSetting } from '../server/db.js';
 import { upsertProperties, upsertBookings } from '../server/sync.js';
 import { periodStats } from '../server/stats.js';
 import {
   parseCsv, parseDate, parseMoney, mapStatus, mapChannel, readGuestyExport, importGuesty, dedupeImported, removeGuestyImport,
+  forgetStaleSeparate,
 } from '../server/guesty.js';
 
 // The exact header row from a real Guesty Lite export (all columns selected).
@@ -216,4 +217,44 @@ test('history imported as a separate property stays separate', () => {
   importGuesty(db, [gStay(-1, '2025-06-01', '2025-06-05', { listing: 'Old cabin (sold)' })], { 'Old cabin (sold)': 'new' });
   dedupeImported(db);
   assert.ok(db.prepare('SELECT room_id FROM bookings WHERE id = -1').get().room_id < 0);
+});
+
+const ONE_ROOM = [{ id: 500, name: 'Laramie Retreat', roomTypes: [{ id: 600, name: 'Whole house', qty: 1 }] }];
+const roomOf = (db, id) => db.prepare('SELECT room_id FROM bookings WHERE id = ?').get(id).room_id;
+
+test('"its own property" chosen while no Beds24 room existed is not a choice: the history still moves over', () => {
+  const db = openDb(':memory:');
+  // What the import form sent before Beds24 was connected: its only option was "new".
+  importGuesty(db, [gStay(-1, '2025-12-10', '2025-12-20'), gStay(-2, '2026-12-20', '2026-12-24', { price: 800 })], { 'Laramie House': 'new' });
+  assert.equal(getSetting(db, 'guesty_separate_rooms'), null, 'nothing to be separate from yet');
+  importGuesty(db, [gStay(-1, '2025-12-10', '2025-12-20')], null);   // no mapping at all is fine too
+  upsertProperties(db, ONE_ROOM);
+  upsertBookings(db, [{ id: 9001, propertyId: 500, roomId: 600, status: 'confirmed', arrival: '2026-12-20', departure: '2026-12-24', price: 800 }]);
+  assert.equal(dedupeImported(db), 1, 'the stay re-entered in Beds24 is recognised');
+  assert.equal(roomOf(db, -1), 600);
+  assert.deepEqual(db.prepare('SELECT id FROM properties').all().map(p => p.id), [500], 'one property, not two');
+  const dec = periodStats(db, '2026-12-01', '2027-01-01');
+  assert.deepEqual([dec.nights, dec.available, dec.revenue], [4, 31, 800], 'not doubled');
+});
+
+test('a database an older version left with such a "separate" mark heals before the first sync', () => {
+  const db = openDb(':memory:');
+  importGuesty(db, [gStay(-1, '2025-12-10', '2025-12-20')]);
+  setSetting(db, 'guesty_separate_rooms', JSON.stringify([roomOf(db, -1)]));   // what the old import recorded
+  forgetStaleSeparate(db);
+  upsertProperties(db, ONE_ROOM);
+  forgetStaleSeparate(db);
+  dedupeImported(db);
+  assert.equal(roomOf(db, -1), 600);
+});
+
+test('a deliberate separate property survives, and one split by the old version is merged by importing the file again', () => {
+  const db = openDb(':memory:');
+  upsertProperties(db, ONE_ROOM);
+  importGuesty(db, [gStay(-1, '2025-06-01', '2025-06-05')], { 'Laramie House': 'new' });
+  forgetStaleSeparate(db); dedupeImported(db);
+  assert.ok(roomOf(db, -1) < 0, 'chosen with a Beds24 room on offer: stays separate');
+  importGuesty(db, [gStay(-1, '2025-06-01', '2025-06-05')], { 'Laramie House': '600' });
+  assert.equal(roomOf(db, -1), 600);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM rooms WHERE id < 0').get().n, 0, 'the emptied local property is gone');
 });

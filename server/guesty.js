@@ -146,8 +146,13 @@ export function readGuestyExport(text) {
  * Write parsed bookings. `mapping` maps each Guesty listing name to an existing room id, or to "new"
  * to create a local property for it (useful before the property exists in Beds24).
  */
-export function importGuesty(db, bookings, mapping = {}) {
+export function importGuesty(db, bookings, mapping) {
+  mapping ||= {};
   const rooms = new Map(db.prepare('SELECT id, property_id FROM rooms').all().map(r => [r.id, r.property_id]));
+  // "Its own property" is only a choice when there is a Beds24 room it could have gone to instead. Before Beds24 is
+  // connected every import lands in a local room, and that one must still move over later (see adoptLocalRooms).
+  const hasReal = [...rooms.keys()].some(id => id > 0);
+  forgetStaleSeparate(db);
   const target = {};
   const nextId = table => Math.min(0, db.prepare(`SELECT MIN(id) m FROM ${table}`).get().m ?? 0) - 1;
   const cols = ['id', 'property_id', 'room_id', 'status', 'channel', 'arrival', 'departure', 'nights', 'guest_name', 'email',
@@ -165,7 +170,7 @@ export function importGuesty(db, bookings, mapping = {}) {
         db.prepare('INSERT INTO properties(id,name) VALUES(?,?)').run(pid, listing);
         db.prepare('INSERT INTO rooms(id,property_id,name,qty) VALUES(?,?,?,1)').run(rid, pid, listing);
         // Chosen as a separate property: never merged into a Beds24 room later (see adoptLocalRooms).
-        if (choice === 'new') setSetting(db, 'guesty_separate_rooms', JSON.stringify([...separateRooms(db), rid]));
+        if (choice === 'new' && hasReal) setSetting(db, 'guesty_separate_rooms', JSON.stringify([...separateRooms(db), rid]));
         target[listing] = { room: rid, property: pid };
         rooms.set(rid, pid);
       } else if (rooms.size === 1) {
@@ -216,6 +221,15 @@ function adoptLocalRooms(db) {
   for (const id of local) move.run(room, property, id);
 }
 const separateRooms = db => { try { return JSON.parse(getSetting(db, 'guesty_separate_rooms') || '[]'); } catch { return []; } };
+
+/**
+ * Earlier versions marked every import made before Beds24 was connected as "separate" (the form's only choice), so
+ * that history never moved onto the Beds24 room. While no Beds24 room exists such a mark can't have been a choice:
+ * drop it. Called before each sync, so it runs before the first one brings the rooms in.
+ */
+export function forgetStaleSeparate(db) {
+  if (getSetting(db, 'guesty_separate_rooms') && !db.prepare('SELECT 1 FROM rooms WHERE id > 0').get()) setSetting(db, 'guesty_separate_rooms', null);
+}
 
 /** Local (negative id) properties exist only to hold imported history; drop them once nothing points at them. */
 function removeEmptyLocalProperties(db) {

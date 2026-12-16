@@ -4,6 +4,9 @@ import { periodStats } from './stats.js';
 import { addDays, diffDays } from './sync.js';
 
 const ACTIVE = "status IN ('confirmed','new')";
+// Seen as an inquiry or request (demand.js keeps those) and never as a stay (the same test automations.js uses).
+const NEVER_A_STAY = `confirmed_at IS NULL AND EXISTS (SELECT 1 FROM demand_signals s WHERE s.booking_id = bookings.id)
+  AND NOT EXISTS (SELECT 1 FROM booking_snapshots n WHERE n.booking_id = bookings.id AND (n.status IS NULL OR n.status IN ('confirmed','new')))`;
 const round = (v, d = 0) => Math.round(v * 10 ** d) / 10 ** d;
 const monthAdd = (ym, n) => {
   const d = new Date(ym + '-01T00:00:00Z'); d.setUTCMonth(d.getUTCMonth() + n);
@@ -58,12 +61,15 @@ export function headline(db, today, propertyId = null) {
   const firstArrival = db.prepare(`SELECT MIN(arrival) a FROM bookings WHERE status != 'block' ${propertyId ? 'AND property_id = ?' : ''}`)
     .get(...(propertyId ? [propertyId] : [])).a;
   // No bookings that early means no history to compare with, rather than a year of zeros.
-  const pair = (from, to, lyFrom, lyTo) => ({ current: stat(periodStats(db, from, to, propertyId)),
-    lastYear: firstArrival && firstArrival < lyTo ? stat(periodStats(db, lyFrom, lyTo, propertyId)) : null });
+  const pair = (from, to, lyFrom, lyTo, bookedBy = null) => ({ current: stat(periodStats(db, from, to, propertyId)),
+    lastYear: firstArrival && firstArrival < lyTo ? stat(periodStats(db, lyFrom, lyTo, propertyId, bookedBy)) : null });
   return {
     ytd: { label: `${year} to date`, ...pair(`${year}-01-01`, tomorrow, `${ly}-01-01`, addDays(lyToday, 1)) },
     trailing12: { label: 'Last 12 months', ...pair(addDays(tomorrow, -365), tomorrow, addDays(tomorrow, -730), addDays(tomorrow, -365)) },
-    next90: { label: 'Next 90 days (on the books)', ...pair(tomorrow, addDays(tomorrow, 90), addDays(tomorrow, -364), addDays(tomorrow, -274)) },
+    // What is booked so far against what was booked by this date last year (as pace() does): against last year's
+    // final figure, the months still filling up would always look far behind.
+    next90: { label: 'Next 90 days (on the books, vs. this point last year)',
+      ...pair(tomorrow, addDays(tomorrow, 90), addDays(tomorrow, -364), addDays(tomorrow, -274), addDays(today, -364) + 'T23:59:59') },
   };
 }
 
@@ -126,7 +132,9 @@ export function byWeekday(db, from, to, propertyId = null) {
 
 /** Cancellations among bookings that were due to arrive in [from, to). */
 export function cancellations(db, from, to, propertyId = null) {
-  const all = stays(db, from, to, propertyId, "status IN ('confirmed','new','cancelled')");
+  // A cancellation is a booking that was made and then called off. An inquiry or request that lapsed was never a
+  // booking, though Beds24 marks it cancelled as well: recognised by never having been seen as a stay.
+  const all = stays(db, from, to, propertyId, `(status IN ('confirmed','new') OR (status = 'cancelled' AND NOT (${NEVER_A_STAY})))`);
   const cancelled = all.filter(b => b.status === 'cancelled');
   const notice = cancelled.filter(b => b.cancelled_at).map(b => diffDays(b.cancelled_at.slice(0, 10), b.arrival));
   const byChannel = {};
