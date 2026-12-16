@@ -1197,7 +1197,7 @@ async function pricingView() {
     if (!r.enough) { $('#psuggestout').textContent = `Not enough history yet (${r.nights} nights; 20 needed).`; return; }
     f.base.value = r.base;
     r.season.forEach((v, i) => { f['season' + i].value = v; }); r.dow.forEach((v, i) => { f['dow' + i].value = v; });
-    $('#psuggestout').textContent = `Filled in from ${r.nights} past nights (average ${money(r.adr)}/night). Review, then Save rules.`;
+    $('#psuggestout').textContent = `Filled in from ${r.nights} past nights (average ${money(r.adr)}/night${r.cleaningFee ? `, after taking your ${money(r.cleaningFee)} cleaning fee off each imported Guesty stay` : ''}). ${r.includesCleaning ? 'Imported Guesty totals include the cleaning fee, so these run high by about your cleaning fee divided by the nights in a typical stay: lower the base to match (or open the Listing page once, so the fee is known, and suggest again). ' : ''}Review, then Save rules.`;
   };
   const ef = $('#peform');
   ef.onsubmit = e => {
@@ -1364,7 +1364,8 @@ async function automationsView() {
 const ls = { property: null, edited: null };
 const fieldInput = (f, val, name) => {
   const v = val ?? '';
-  if (f.type === 'select') return `<select name="${name}"><option value=""></option>${f.options.map(o => `<option ${o === v ? 'selected' : ''}>${o}</option>`).join('')}</select>`;
+  // A value Beds24 holds that isn't one of the choices is offered too, so it shows (and is sent back) as it is.
+  if (f.type === 'select') return `<select name="${name}"><option value=""></option>${(v === '' || f.options.includes(String(v)) ? f.options : [String(v), ...f.options]).map(o => `<option ${o === String(v) ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`;
   if (f.type === 'textarea') return `<textarea name="${name}" rows="${f.max > 5000 ? 8 : 4}" maxlength="${f.max}" data-count="${f.max}" data-ai="${f.key}">${esc(v)}</textarea>`;
   if (f.type === 'int' || f.type === 'money') return `<input name="${name}" type="number" step="${f.type === 'money' ? '0.01' : '1'}" min="${f.min}" max="${f.max}" value="${esc(v)}" style="width:9em">`;
   return `<input name="${name}" value="${esc(v)}" maxlength="${f.max || 200}" data-count="${f.max || 200}" ${f.key === 'headline' || f.key === 'contentHeadline' ? `data-ai="${f.key}"` : ''}>`;

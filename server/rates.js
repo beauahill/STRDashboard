@@ -63,7 +63,8 @@ export function readDays(db, roomId, start, days) {
 export function planChanges(db, req, today = localToday(doorSettings(db).tz)) {
   const roomId = Number(req.roomId);
   if (!db.prepare('SELECT 1 FROM rooms WHERE id = ? AND id > 0').get(roomId)) throw userError('Choose a room that exists in Beds24.');
-  const isDate = s => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && iso(Date.parse(s)) === s;
+  // A real calendar date: Date.parse reads 2026-02-30 as March 2 and 2026-13-01 as nothing at all.
+  const isDate = s => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s)) && iso(Date.parse(s)) === s;
   if (!isDate(req.from) || !isDate(req.to)) throw userError('Choose a start and end date.');
   if (req.to < req.from) throw userError('The end date is before the start date.');
   if (req.from < today) throw userError('Past dates can\'t be changed.');
@@ -125,8 +126,8 @@ export function toCalendarRanges(plan) {
 }
 
 /** Send a planned change to Beds24, confirm it by re-reading the calendar, and log it. */
-export async function applyChanges(db, client, req) {
-  const plan = planChanges(db, req);
+export async function applyChanges(db, client, req, today = undefined) {
+  const plan = planChanges(db, req, today);
   if (!plan.changes.length) return { applied: 0, summary: plan.summary, warnings: ['Nothing to change: those nights already have these values.'] };
   const log = db.prepare(`INSERT INTO change_log(at,room_id,date_from,date_to,nights,summary,ok,error) VALUES(?,?,?,?,?,?,?,?)`);
   const at = new Date().toISOString();

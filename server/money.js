@@ -2,12 +2,14 @@
 // tax report for bookings on channels that don't collect and remit the tax themselves.
 // Income is counted by night of stay (a stay crossing months counts partly in each), like the Dashboard.
 import { getSetting, setSetting } from './db.js';
-import { addDays, diffDays } from './sync.js';
+import { addDays, diffDays, iso } from './sync.js';
 import { doorSettings, localToday } from './doors.js';
 
 const err = (msg, status = 400) => Object.assign(new Error(msg), { status });
 const r2 = v => Math.round(v * 100) / 100;
 const MONTHS = Array.from({ length: 12 }, (_, i) => String(i + 1).padStart(2, '0'));
+// A real calendar date: Date.parse reads 2026-02-30 as March 2, and string comparison would take 2026-99-99.
+const isDate = s => /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s)) && iso(Date.parse(s)) === s;
 
 export const CATEGORIES = ['Cleaning', 'Supplies', 'Repairs & maintenance', 'Utilities', 'Internet & TV', 'Insurance', 'Property tax',
   'Mortgage interest', 'HOA', 'Software & subscriptions', 'Platform fees', 'Advertising', 'Furnishings & equipment', 'Professional fees', 'Travel', 'Other'];
@@ -44,7 +46,7 @@ export function saveMoneySettings(db, input = {}) {
 // ---------- Expenses ----------
 function cleanExpense(db, x) {
   const date = String(x.date || '');
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(date))) throw err('Choose the expense date.');
+  if (!isDate(date)) throw err('Choose the expense date.');
   if (!CATEGORIES.includes(x.category)) throw err('Choose a category.');
   const amount = Number(x.amount);
   if (!(Number.isFinite(amount) && amount > 0 && amount <= 1e7)) throw err('Enter the amount.');
@@ -52,7 +54,7 @@ function cleanExpense(db, x) {
   if (pid != null && !db.prepare('SELECT 1 FROM properties WHERE id = ?').get(pid)) throw err('Unknown property.');
   const repeat = x.repeat === 'monthly' ? 'monthly' : null;
   const until = repeat && x.until ? String(x.until) : null;
-  if (until && (!/^\d{4}-\d{2}-\d{2}$/.test(until) || until < date)) throw err('"Until" must be a date after the first one.');
+  if (until && (!isDate(until) || until < date)) throw err('"Until" must be a date after the first one.');
   return { date, category: x.category, vendor: String(x.vendor || '').trim().slice(0, 100), description: String(x.description || '').trim().slice(0, 500), amount: r2(amount), pid, repeat, until };
 }
 
@@ -147,17 +149,18 @@ export function pnl(db, year, { propertyId = null, today = new Date().toISOStrin
     exp[cat] = Object.fromEntries(MONTHS.map(m => [m, inc.checkouts[m] * s.cleaningPerStay]));
   }
   const sum = o => Object.values(o).reduce((a, v) => a + v, 0);
-  const month = m => {
-    const expenses = Object.values(exp).reduce((a, c) => a + c[m], 0);
-    const net = inc.gross[m] - inc.fees[m];
-    return { month: `${year}-${m}`, future: `${year}-${m}` > today.slice(0, 7), nights: inc.nights[m], gross: r2(inc.gross[m]), fees: r2(inc.fees[m]), net: r2(net),
-      tax: r2(inc.tax[m]), expenses: r2(expenses), profit: r2(net - expenses) };
+  // Each row is rounded once and then adds up as shown (net = gross - fees, profit = net - expenses, to the cent).
+  const row = (gross, fees, tax, expenses) => {
+    const r = { gross: r2(gross), fees: r2(fees), tax: r2(tax), expenses: r2(expenses) };
+    r.net = r2(r.gross - r.fees); r.profit = r2(r.net - r.expenses);
+    return r;
   };
-  const months = MONTHS.map(month);
-  const total = k => r2(months.reduce((a, m) => a + m[k], 0));
+  const expensesIn = m => Object.values(exp).reduce((a, c) => a + c[m], 0);
+  const months = MONTHS.map(m => ({ month: `${year}-${m}`, future: `${year}-${m}` > today.slice(0, 7), nights: inc.nights[m], ...row(inc.gross[m], inc.fees[m], inc.tax[m], expensesIn(m)) }));
+  // The year is totalled from the exact amounts, not from twelve rounded months (which drifts by a cent or two).
   return {
     year, months,
-    total: { nights: months.reduce((a, m) => a + m.nights, 0), gross: total('gross'), fees: total('fees'), net: total('net'), tax: total('tax'), expenses: total('expenses'), profit: total('profit') },
+    total: { nights: months.reduce((a, m) => a + m.nights, 0), ...row(sum(inc.gross), sum(inc.fees), sum(inc.tax), MONTHS.reduce((a, m) => a + expensesIn(m), 0)) },
     expenses: Object.entries(exp).map(([category, byMonth]) => ({ category, months: MONTHS.map(m => r2(byMonth[m])), total: r2(sum(byMonth)) })).sort((a, b) => b.total - a.total),
     channels: Object.entries(inc.byChannel).map(([channel, byMonth]) => ({ channel, months: MONTHS.map(m => r2(byMonth[m])), total: r2(sum(byMonth)) })).sort((a, b) => b.total - a.total),
     estimatedCleaning: !!s.cleaningPerStay,
@@ -185,7 +188,7 @@ export function markPayout(db, bookingId, { amount, receivedOn, note } = {}) {
   if (amount === '' || amount == null) { db.prepare('DELETE FROM payouts_received WHERE booking_id = ?').run(bookingId); return null; }
   const v = Number(amount);
   if (!(Number.isFinite(v) && v >= 0 && v <= 1e7)) throw err('Enter the amount received.');
-  const on = receivedOn && /^\d{4}-\d{2}-\d{2}$/.test(receivedOn) ? receivedOn : localToday(doorSettings(db).tz);
+  const on = receivedOn && isDate(String(receivedOn)) ? receivedOn : localToday(doorSettings(db).tz);
   db.prepare(`INSERT INTO payouts_received(booking_id, amount, received_on, note, updated_at) VALUES(?,?,?,?,?)
     ON CONFLICT(booking_id) DO UPDATE SET amount = excluded.amount, received_on = excluded.received_on, note = excluded.note, updated_at = excluded.updated_at`)
     .run(bookingId, r2(v), on, String(note || '').slice(0, 300), new Date().toISOString());
@@ -199,10 +202,11 @@ export function markPayout(db, bookingId, { amount, receivedOn, note } = {}) {
  */
 export function taxReport(db, year, { propertyId = null } = {}) {
   year = Number(year);
+  if (!Number.isInteger(year) || year < 2000 || year > 2100) throw err('Choose a year.');
   const s = moneySettings(db);
   const inc = incomeByMonth(db, year, propertyId);
   const rate = s.taxes.reduce((a, t) => a + t.pct, 0) / 100;
-  const months = MONTHS.map(m => {
+  const exact = MONTHS.map(m => {
     let remitted = 0, owner = 0;
     const byChannel = {};
     for (const [ch, byMonth] of Object.entries(inc.byChannel)) {
@@ -211,11 +215,17 @@ export function taxReport(db, year, { propertyId = null } = {}) {
       byChannel[ch] = r2(v);
       if (s.remits[ch] ?? s.remits.Other) remitted += v; else owner += v;
     }
-    return { month: `${year}-${m}`, remitted: r2(remitted), owner: r2(owner), due: r2(owner * rate), byTax: s.taxes.map(t => ({ name: t.name, amount: r2(owner * t.pct / 100) })), byChannel };
+    return { month: `${year}-${m}`, remitted, owner, byChannel };
   });
+  // Quarters and the year are worked out from the exact amounts, not by adding up rounded months; tax due is always
+  // the rate applied to the revenue shown beside it.
+  const of = (ms, k) => r2(ms.reduce((a, m) => a + m[k], 0));
+  const due = owner => r2(owner * rate);
+  const months = exact.map(m => ({ month: m.month, remitted: r2(m.remitted), owner: r2(m.owner), due: due(r2(m.owner)), byTax: s.taxes.map(t => ({ name: t.name, amount: r2(r2(m.owner) * t.pct / 100) })), byChannel: m.byChannel }));
   const quarters = [0, 1, 2, 3].map(q => {
-    const ms = months.slice(q * 3, q * 3 + 3);
-    return { quarter: `Q${q + 1} ${year}`, owner: r2(ms.reduce((a, m) => a + m.owner, 0)), due: r2(ms.reduce((a, m) => a + m.due, 0)) };
+    const owner = of(exact.slice(q * 3, q * 3 + 3), 'owner');
+    return { quarter: `Q${q + 1} ${year}`, owner, due: due(owner) };
   });
-  return { year, settings: s, months, quarters, total: { remitted: r2(months.reduce((a, m) => a + m.remitted, 0)), owner: r2(months.reduce((a, m) => a + m.owner, 0)), due: r2(months.reduce((a, m) => a + m.due, 0)) } };
+  const owner = of(exact, 'owner');
+  return { year, settings: s, months, quarters, total: { remitted: of(exact, 'remitted'), owner, due: due(owner) } };
 }

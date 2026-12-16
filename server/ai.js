@@ -188,16 +188,19 @@ const DRAFT_SYSTEM = `You draft replies to short-term-rental guests for the host
 - Greet the guest by first name. Sign off simply; add a name only if the house notes give one.
 - Return only the message text.`;
 
-export async function draftReply(db, bookingId, { instructions = '', client = null } = {}) {
+const ACCESS_VAR = /address|code|key|lock|gate|garage|door|entry|access/;
+
+export async function draftReply(db, bookingId, { instructions = '', client = null, today = null } = {}) {
   const t = thread(db, bookingId);
   const b = t.booking;
   if (!b) throw err('This conversation has no booking details to draft from.');
   const ds = doorSettings(db);
-  const today = localToday(ds.tz);
+  today ||= localToday(ds.tz);
   const confirmed = ['confirmed', 'new'].includes(b.status);
   // Access details (door code, address, directions, guidebook link) only once the stay is close, within the same
   // lookahead the door codes use: a guest two months out doesn't need them, and a draft mustn't be able to hand them over.
-  const access = confirmed && diffDays(today, b.arrival) <= ds.lookahead;
+  // Nor does a guest who has already left.
+  const access = confirmed && diffDays(today, b.arrival) <= ds.lookahead && b.departure >= today;
   const p = property(db, b.property_id);
   const notes = getSetting(db, `ai_notes_${b.property_id}`);
   const saved = savedReplies(db);
@@ -215,11 +218,12 @@ export async function draftReply(db, bookingId, { instructions = '', client = nu
     if (access && t.vars.guidebook_link) stay.push(`Guidebook link: ${t.vars.guidebook_link}`);
     // The owner's property details (Wi-Fi, parking...) only when the host actually hands them out, i.e. they are a
     // {fill-in} in a saved reply or an automated message; whatever else is kept there (an alarm code, the cleaner's
-    // number) stays out of the prompt. Anything address-like is an access detail.
+    // number) stays out of the prompt. Anything that reads like a way in (an address, a gate or lockbox code, where the
+    // key is) is an access detail.
     const used = new Set([...saved.map(r => r.body), ...db.prepare('SELECT body FROM automations').all().map(x => x.body)]
       .flatMap(s => [...s.matchAll(/\{(\w+)\}/g)].map(m => m[1])));
     for (const [k, v] of Object.entries(t.vars)) {
-      if (v && !BUILTIN_VARS.includes(k) && used.has(k) && (access || !/address/.test(k))) stay.push(`${k.replace(/_/g, ' ')}: ${v}`);
+      if (v && !BUILTIN_VARS.includes(k) && used.has(k) && (access || !ACCESS_VAR.test(k))) stay.push(`${k.replace(/_/g, ' ')}: ${v}`);
     }
   }
   const listing = await listingFor(db, client, b.property_id);
@@ -292,8 +296,8 @@ const PRICING_SYSTEM = `You're a revenue manager advising the owner of a short-t
 - If you think a local event is missing from the list, say so and mark it as something to verify.
 - Keep it short: a two-sentence verdict, then a few bullet points. Use markdown bullets and **bold** sparingly.`;
 
-export async function reviewPricing(db, roomId, { date = null, question = '' } = {}) {
-  const today = localToday(doorSettings(db).tz);
+export async function reviewPricing(db, roomId, { date = null, question = '', today = null } = {}) {
+  today ||= localToday(doorSettings(db).tz);
   const room = db.prepare('SELECT r.*, p.name property_name, p.city FROM rooms r JOIN properties p ON p.id = r.property_id WHERE r.id = ?').get(roomId);
   if (!room) throw err('Choose a room.');
   const start = date && date > today ? date : today;
