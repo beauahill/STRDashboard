@@ -18,6 +18,8 @@ const addBooking = (db, b) => db.prepare(`INSERT INTO bookings(id,property_id,ro
   b.guest || 'Sam Rivers', b.adults ?? 2, b.children ?? 0, b.price ?? 600, b.booked_at ?? null, b.cancelled_at ?? null, b.first_seen ?? ago(5), b.source || 'beds24');
 const addMessage = (db, id, bookingId, body, time, { source = 'guest', read = 0 } = {}) =>
   db.prepare('INSERT INTO messages(id,booking_id,source,body,time,read) VALUES(?,?,?,?,?,?)').run(id, bookingId, source, body, time, read);
+// A door-code run that reached every lock, at this moment (as the app does every ten minutes).
+const doorsRan = (db, t) => { setSetting(db, 'door_last_run', new Date(t).toISOString()); setSetting(db, 'door_ok_at', new Date(t).toISOString()); };
 function fakeFetch({ fail = false, retryAfter = null } = {}) {
   const calls = [];
   const fn = async (url, opts) => {
@@ -92,6 +94,10 @@ test('bookings, requests and cancellations: only ones made after switching on', 
   addBooking(db, { id: 3, booked_at: ago(60 * 24 * 40), first_seen: ago(2) });   // old booking, seen for the first time by a full sync
   addBooking(db, { id: 4, status: 'cancelled', guest: 'Cal Cancel', booked_at: ago(60 * 24 * 10), cancelled_at: ago(30) });
   addBooking(db, { id: 5, status: 'cancelled', booked_at: ago(60 * 24 * 10), cancelled_at: ago(120) });   // cancelled before switching on
+  // Beds24 reports an inquiry that expired, and a request that was declined, as cancelled too: neither was ever a stay.
+  addBooking(db, { id: 7, status: 'cancelled', guest: 'Ivy Inquirer', booked_at: ago(60 * 24), cancelled_at: ago(25) });
+  addBooking(db, { id: 8, status: 'cancelled', guest: 'Rex Declined', booked_at: ago(60 * 24), cancelled_at: ago(25) });
+  db.exec("INSERT INTO booking_snapshots(booking_id,arrival,departure,status) VALUES(4,'2026-10-16','2026-10-18','confirmed'),(5,'2026-10-16','2026-10-18','confirmed'),(7,'2026-10-16','2026-10-18','inquiry'),(8,'2026-10-16','2026-10-18','request')");
   addBooking(db, { id: -6, booked_at: ago(10), source: 'guesty' });
   const items = collect(db, NOW);
   assert.deepEqual(items.map(i => i.title), ['Cancelled: Cal Cancel', 'New booking: Sam Rivers', 'Booking request from Rae Request: respond within 24 hours']);
@@ -114,7 +120,7 @@ test('problems: failed automated message, door code not working before arrival, 
     INSERT INTO automation_sends(automation_id,booking_id,key,status,error,updated_at) VALUES(1,1,'','failed','Beds24 rejected it','${ago(3)}');
     INSERT INTO locks(device_id,name,room_id) VALUES('d1','Front door',10);`);
   setSetting(db, 'door_auto', '1');
-  setSetting(db, 'door_last_run', ago(10));
+  doorsRan(db, NOW - 10 * 60e3);
   setSetting(db, 'beds24_refresh_token', 'r');
   setSetting(db, 'last_sync', ago(90));
   setSetting(db, 'last_sync_error', 'Beds24 returned 500');
@@ -181,7 +187,7 @@ test('a door alert is sent again after the code was fine in between, and once mo
   const db = setup();
   db.exec("INSERT INTO locks(device_id,name,room_id) VALUES('d1','Front door',10)");
   setSetting(db, 'door_auto', '1');
-  setSetting(db, 'door_last_run', ago(5));
+  doorsRan(db, NOW - 5 * 60e3);
   addBooking(db, { id: 1, arrival: '2026-10-14', departure: '2026-10-16', first_seen: ago(60 * 24) });
   const f = fakeFetch();
   await runNotifications(db, { now: NOW, fetchImpl: f.fn });
@@ -195,20 +201,25 @@ test('a door alert is sent again after the code was fine in between, and once mo
   // Check-in day, noon: the lock reports an error. A new problem, so it is pushed again.
   const checkin = NOW + 24 * 3600e3;
   dev(JSON.stringify([{ error_code: 'august_lock_temporarily_offline', message: 'Lock is offline' }]));
+  doorsRan(db, checkin - 5 * 60e3);
   await runNotifications(db, { now: checkin, fetchImpl: f.fn });
   assert.deepEqual(f.calls.map(c => [c.body.title, c.body.message]), [['Door code problem: Sam Rivers arrives Oct 14', 'No door code yet'], ['Door code problem: Sam Rivers arrives today', 'Lock is offline']]);
+  doorsRan(db, checkin + 3600e3);
   await runNotifications(db, { now: checkin + 3600e3, fetchImpl: f.fn });
   assert.equal(f.calls.length, 2, 'the same problem is not repeated');
 
   // A problem pushed the day before and still there at check-in is said once more that day.
   const db2 = setup();
   db2.exec("INSERT INTO locks(device_id,name,room_id) VALUES('d1','Front door',10)");
-  setSetting(db2, 'door_auto', '1'); setSetting(db2, 'door_last_run', ago(5));
+  setSetting(db2, 'door_auto', '1'); doorsRan(db2, NOW - 5 * 60e3);
   addBooking(db2, { id: 1, arrival: '2026-10-14', departure: '2026-10-16', first_seen: ago(60 * 24) });
   const g = fakeFetch();
   await runNotifications(db2, { now: NOW, fetchImpl: g.fn });
+  doorsRan(db2, NOW + 3600e3);
   await runNotifications(db2, { now: NOW + 3600e3, fetchImpl: g.fn });
+  doorsRan(db2, checkin);
   await runNotifications(db2, { now: checkin, fetchImpl: g.fn });
+  doorsRan(db2, checkin + 3600e3);
   await runNotifications(db2, { now: checkin + 3600e3, fetchImpl: g.fn });
   assert.deepEqual(g.calls.map(c => c.body.title), ['Door code problem: Sam Rivers arrives Oct 14', 'Door code problem: Sam Rivers arrives today']);
 });
@@ -220,6 +231,7 @@ test('a changed booking is not reported as having no code until a door-code run 
   addBooking(db, { id: 1, arrival: '2026-10-14', departure: '2026-10-16', first_seen: ago(60 * 24) });
   db.prepare('UPDATE bookings SET modified_at = ? WHERE id = 1').run(ago(1));   // dates just changed in Beds24
   const door = () => collect(db, NOW).filter(i => i.refs[0][0] === 'door');
+  boot.at = NOW - 60e3;   // just started: no run has had the time yet
   assert.deepEqual(door(), [], 'no run yet');
   setSetting(db, 'door_last_run', ago(5));
   assert.deepEqual(door(), [], 'the last run was before the change');
@@ -235,4 +247,85 @@ test("a restart after downtime doesn't raise the 'Beds24 hasn't synced' alarm", 
   assert.deepEqual(collect(db, NOW).filter(i => i.refs[0][0] === 'sync'), []);
   boot.at = NOW - 61 * 60e3;
   assert.equal(collect(db, NOW).filter(i => i.refs[0][0] === 'sync').length, 1, 'up for an hour without a sync is a problem');
+});
+
+test('a message stuck waiting an hour past its time is pushed once, well before its deadline', async () => {
+  const db = setup();
+  addBooking(db, { id: 1, arrival: '2026-10-15', departure: '2026-10-17', first_seen: ago(60 * 24 * 5) });
+  addBooking(db, { id: 2, arrival: '2026-10-15', departure: '2026-10-17', guest: 'Lee Late', first_seen: ago(60 * 24 * 5) });
+  db.exec(`INSERT INTO automations(id,name,anchor,body) VALUES(1,'Check-in instructions','arrival','Code {door_code}');
+    INSERT INTO automation_sends(automation_id,booking_id,key,status,error,scheduled_at,updated_at) VALUES
+      (1,1,'2026-10-15','waiting','Waiting for: {door_code}','${ago(90)}','${ago(2)}'),
+      (1,2,'2026-10-15','waiting','Waiting for: {door_code}','${ago(30)}','${ago(2)}')`);
+  const stuck = () => collect(db, NOW).filter(i => i.refs[0][0] === 'waiting');
+  assert.deepEqual(stuck().map(i => [i.title, i.message, i.refs[0][1]]), [['Automated message is stuck', 'Check-in instructions to Sam Rivers: Waiting for: {door_code}', '1:1:2026-10-15']],
+    'the one 90 minutes late, not the one 30 minutes late');
+  const f = fakeFetch();
+  await runNotifications(db, { now: NOW, fetchImpl: f.fn });
+  await runNotifications(db, { now: NOW + 5 * 60e3, fetchImpl: f.fn });
+  assert.equal(f.calls.filter(c => c.body.title === 'Automated message is stuck').length, 1, 'once');
+  db.prepare("UPDATE automation_sends SET status = 'sent' WHERE booking_id = 1").run();
+  assert.deepEqual(collect(db, NOW + 10 * 60e3).filter(i => i.refs[0][0] === 'waiting'), []);
+});
+
+test('a message for a direct guest asks the owner to send it by hand, once, linking to the conversation', async () => {
+  const db = setup();
+  addBooking(db, { id: 1, channel: 'Direct', guest: 'Dee Direct', first_seen: ago(60 * 24 * 5) });
+  db.exec(`INSERT INTO automations(id,name,anchor,body) VALUES(1,'Check-in instructions','arrival','Code {door_code}');
+    INSERT INTO automation_sends(automation_id,booking_id,key,status,body,scheduled_at,updated_at) VALUES(1,1,'2026-10-16','manual','Code 4242','${ago(3)}','${ago(3)}')`);
+  process.env.RAILWAY_PUBLIC_DOMAIN = 'strdash.example.app';
+  try {
+    const [n] = collect(db, NOW);
+    assert.equal(n.title, 'Send by hand: Check-in instructions for Dee Direct');
+    assert.match(n.message, /direct booking, which Beds24 can't deliver messages for/);
+    assert.equal(n.click, 'https://strdash.example.app/#/inbox/1');
+    assert.deepEqual(n.refs, [['manual', '1:1:2026-10-16']]);
+  } finally { delete process.env.RAILWAY_PUBLIC_DOMAIN; }
+  const f = fakeFetch();
+  await runNotifications(db, { now: NOW, fetchImpl: f.fn });
+  await runNotifications(db, { now: NOW + 60e3, fetchImpl: f.fn });
+  assert.equal(f.calls.length, 1, 'once per message');
+  db.prepare("UPDATE automation_sends SET status = 'sent_manual'").run();
+  db.exec("DELETE FROM notification_log");
+  assert.deepEqual(collect(db, NOW), [], 'nothing once the owner has marked it sent');
+});
+
+test('an inquiry that becomes a booking days later is a new booking then', () => {
+  const db = setup();
+  // Asked three days ago (before notifications could matter), booked twenty minutes ago.
+  addBooking(db, { id: 1, guest: 'Ivy Inquirer', booked_at: ago(60 * 24 * 3), first_seen: ago(60 * 24 * 3) });
+  assert.deepEqual(collect(db, NOW), [], 'an old booking as far as anyone can tell');
+  db.prepare('UPDATE bookings SET confirmed_at = ? WHERE id = 1').run(ago(20));
+  assert.deepEqual(collect(db, NOW).map(i => [i.title, i.time]), [['New booking: Ivy Inquirer', NOW - 20 * 60e3]]);
+  // A request the owner was already told about isn't announced again when it's accepted.
+  addBooking(db, { id: 2, status: 'request', guest: 'Rae Request', booked_at: ago(50) });
+  db.prepare("INSERT INTO notification_log(kind, ref, at, title, ok, attempts) VALUES('booking', '2', ?, 'x', 1, 1)").run(ago(49));
+  db.prepare("UPDATE bookings SET status = 'confirmed', confirmed_at = ? WHERE id = 2").run(ago(5));
+  assert.deepEqual(collect(db, NOW).map(i => i.title), ['New booking: Ivy Inquirer']);
+  // A stay that was an inquiry first, then booked, then cancelled, is a real cancellation.
+  db.prepare("UPDATE bookings SET status = 'cancelled', cancelled_at = ? WHERE id = 1").run(ago(2));
+  assert.deepEqual(collect(db, NOW).map(i => i.title), ['Cancelled: Ivy Inquirer']);
+});
+
+test('door codes not being kept up to date is pushed once per spell', async () => {
+  const db = setup();
+  db.exec("INSERT INTO locks(device_id,name,room_id) VALUES('d1','Front door',10)");
+  setSetting(db, 'door_auto', '1');
+  doorsRan(db, NOW - 3 * 3600e3);                      // the last run that worked, three hours ago
+  setSetting(db, 'door_run_error', 'Seam rejected the API key. Check it in Settings.');
+  addBooking(db, { id: 1, arrival: '2026-10-20', departure: '2026-10-22', booked_at: ago(60 * 24 * 9), first_seen: ago(60 * 24 * 9) });   // a week out
+  const f = fakeFetch();
+  boot.at = NOW - 10 * 60e3;
+  await runNotifications(db, { now: NOW, fetchImpl: f.fn });
+  assert.equal(f.calls.length, 0, 'ten minutes after a restart is too soon to say');
+  boot.at = NOW - 2 * 3600e3;
+  for (const m of [0, 1, 2, 30]) await runNotifications(db, { now: NOW + m * 60e3, fetchImpl: f.fn });
+  assert.deepEqual(f.calls.map(c => [c.body.title, c.body.message]), [['Door codes aren\'t updating',
+    'Door codes aren\'t being kept up to date (last worked Oct 13, 9:00 AM): Seam rejected the API key. Check it in Settings.\nNext: Sam Rivers arrives Oct 20.']]);
+  // Fixed, then broken again later: a new spell, said again.
+  doorsRan(db, NOW + 40 * 60e3);
+  await runNotifications(db, { now: NOW + 41 * 60e3, fetchImpl: f.fn });
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM notification_log WHERE kind = 'door'").get().n, 0);
+  await runNotifications(db, { now: NOW + 80 * 60e3, fetchImpl: f.fn });
+  assert.equal(f.calls.length, 2);
 });

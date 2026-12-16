@@ -71,7 +71,8 @@ CREATE TABLE IF NOT EXISTS automations (
   channels TEXT, min_nights INTEGER, body TEXT NOT NULL,
   enabled INTEGER DEFAULT 0, enabled_at TEXT, sort INTEGER DEFAULT 0
 );
--- One row per automation per booking (per date change): what was sent, is waiting, failed or was skipped.
+-- One row per automation per booking (per stay date, or per date change): what was sent, is waiting, failed, was
+-- skipped, or is for the owner to send by hand (manual, then sent_manual) because Beds24 can't reach the guest.
 CREATE TABLE IF NOT EXISTS automation_sends (
   automation_id INTEGER NOT NULL, booking_id INTEGER NOT NULL, key TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL, scheduled_at TEXT, sent_at TEXT, error TEXT, body TEXT, updated_at TEXT,
@@ -152,13 +153,17 @@ const ADDED_COLUMNS = [
   ['booking_snapshots', 'status', 'TEXT'],                    // last status seen, to notice a request being accepted
   ['locks', 'missing', 'INTEGER DEFAULT 0'],                  // 1 while Seam stops listing the lock (assignment kept)
   ['pricing_events', 'series', 'TEXT'],                       // the built-in yearly event this row is one year of
+  ['automation_sends', 'tried_at', 'TEXT'],                   // set while a send's outcome is unknown (no answer from Beds24)
+  ['automation_sends', 'attempts', 'INTEGER DEFAULT 0'],      // sends tried whose outcome was unknown
+  ['automation_sends', 'after_msg', 'INTEGER'],               // newest message id on the thread before the first try
 ];
 
 export function openDb(path = ':memory:') {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   // WAL with synchronous=NORMAL: still safe across a crash of this single process, far fewer fsyncs on a network volume.
-  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+  // secure_delete: a deleted row (a guest's ID photo) is overwritten in the file, not just unlinked.
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA secure_delete = ON;');
   db.exec(SCHEMA);
   for (const [table, col, def] of ADDED_COLUMNS) {
     if (!db.prepare(`PRAGMA table_info(${table})`).all().some(c => c.name === col)) {

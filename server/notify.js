@@ -4,6 +4,7 @@
 import { randomBytes } from 'node:crypto';
 import { getSetting, setSetting } from './db.js';
 import { doorAlerts, doorSettings, localToday } from './doors.js';
+import { wasStay } from './automations.js';
 import { upsertBookings } from './sync.js';
 import { homeNotifications } from './ha.js';
 import { guardNotices } from './rateguard.js';
@@ -135,19 +136,22 @@ export function collect(db, now = Date.now()) {
   const booking = b => [b.channel, stay(b) && `${stay(b)} (${plural(b.nights, 'night')})`, (b.adults || 0) + (b.children || 0) ? plural((b.adults || 0) + (b.children || 0), 'guest') : '',
     b.price ? `$${Math.round(b.price).toLocaleString('en-US')}` : ''].filter(Boolean).join(' · ');
   if (s.bookings) {
-    // Only bookings made since notifications were switched on: the first full sync never floods the phone.
-    for (const b of db.prepare(`SELECT * FROM bookings WHERE source = 'beds24' AND id > 0 AND status IN ('confirmed','new','request') AND booked_at IS NOT NULL`).all()) {
-      if (!(at(b.booked_at) >= since) || !pending('booking', b.id)) continue;
+    // Only bookings made since notifications were switched on: the first full sync never floods the phone. An inquiry
+    // that turns into a booking days later became one when it was confirmed, not when the guest first asked.
+    for (const b of db.prepare(`SELECT * FROM bookings WHERE source = 'beds24' AND id > 0 AND status IN ('confirmed','new','request') AND COALESCE(confirmed_at, booked_at) IS NOT NULL`).all()) {
+      const made = at(b.confirmed_at) || at(b.booked_at);
+      if (!(made >= since) || !pending('booking', b.id)) continue;
       const request = b.status === 'request';
       out.push({
         title: request ? `Booking request from ${b.guest_name || 'a guest'}: respond within 24 hours` : `New booking: ${b.guest_name || 'guest'}`,
-        message: booking(b), tags: [request ? 'bell' : 'house'], priority: request ? 4 : 3, click: link('/#/bookings'), refs: [['booking', b.id]], time: at(b.booked_at),
+        message: booking(b), tags: [request ? 'bell' : 'house'], priority: request ? 4 : 3, click: link('/#/bookings'), refs: [['booking', b.id]], time: made,
       });
     }
   }
   if (s.cancellations) {
     for (const b of db.prepare(`SELECT * FROM bookings WHERE source = 'beds24' AND id > 0 AND status = 'cancelled' AND cancelled_at IS NOT NULL`).all()) {
-      if (!(at(b.cancelled_at) >= since) || !pending('cancelled', b.id)) continue;
+      // Beds24 also reports an expired inquiry and a declined request as cancelled: only a real stay is a cancellation.
+      if (!(at(b.cancelled_at) >= since) || !wasStay(db, b) || !pending('cancelled', b.id)) continue;
       out.push({ title: `Cancelled: ${b.guest_name || 'guest'}`, message: booking(b), tags: ['x'], priority: 3, click: link('/#/bookings'), refs: [['cancelled', b.id]], time: at(b.cancelled_at) });
     }
   }
@@ -159,18 +163,42 @@ export function collect(db, now = Date.now()) {
       out.push({ title: 'Automated message failed', message: `${f.name} to ${f.guest_name || 'a guest'}: ${f.error || 'not sent'}`, tags: ['warning'], priority: 4,
         click: link('/#/automations'), refs: [['automation', ref]], time: at(f.updated_at) });
     }
-    const alerts = doorAlerts(db, { days: 2, now });
+    // A message still waiting an hour after it should have gone (a missing fill-in, Beds24 not answering) is said
+    // once, while there's time to act: its deadline, when it fails, can be half a day after check-in.
+    for (const w of db.prepare(`SELECT s.automation_id, s.booking_id, s.key, s.error, s.scheduled_at, s.updated_at, a.name, b.guest_name FROM automation_sends s
+        JOIN automations a ON a.id = s.automation_id LEFT JOIN bookings b ON b.id = s.booking_id WHERE s.status = 'waiting' AND s.scheduled_at <= ?`).all(new Date(now - 3600e3).toISOString())) {
+      const ref = `${w.automation_id}:${w.booking_id}:${w.key}`;
+      if (!(at(w.updated_at) >= since) || !pending('waiting', ref)) continue;
+      out.push({ title: 'Automated message is stuck', message: `${w.name} to ${w.guest_name || 'a guest'}: ${w.error || 'not sent yet'}`, tags: ['hourglass'], priority: 4,
+        click: link('/#/automations'), refs: [['waiting', ref]], time: now });
+    }
+    // A message for a guest Beds24 can't reach (a direct booking) is the owner's to send.
+    for (const m of db.prepare(`SELECT s.automation_id, s.booking_id, s.key, s.updated_at, a.name, b.guest_name, b.channel FROM automation_sends s
+        JOIN automations a ON a.id = s.automation_id LEFT JOIN bookings b ON b.id = s.booking_id WHERE s.status = 'manual'`).all()) {
+      const ref = `${m.automation_id}:${m.booking_id}:${m.key}`;
+      if (!(at(m.updated_at) >= since) || !pending('manual', ref)) continue;
+      out.push({ title: `Send by hand: ${m.name} for ${m.guest_name || 'a guest'}`,
+        message: `This is a ${m.channel === 'Direct' ? 'direct' : m.channel || 'direct'} booking, which Beds24 can't deliver messages for. The text is ready in the app: email or text it to the guest.`,
+        tags: ['email'], priority: 4, click: link(`/#/inbox/${m.booking_id}`), refs: [['manual', ref]], time: at(m.updated_at) });
+    }
+    const alerts = doorAlerts(db, { days: 2, now, upSince: boot.at });
     // A stay whose code is fine again forgets its door alerts, so a later problem (say, at check-in) is pushed afresh.
-    const live = new Set(alerts.map(d => String(d.id)));
+    const live = new Set(alerts.map(d => (d.run ? 'run' : String(d.id))));
     for (const r of db.prepare("SELECT ref FROM notification_log WHERE kind = 'door'").all()) {
       if (!live.has(r.ref.split(':')[0])) db.prepare("DELETE FROM notification_log WHERE kind = 'door' AND ref = ?").run(r.ref);
     }
     // A code still being programmed right after a booking isn't a problem yet; give it 30 minutes. On check-in day a
     // problem that is still there is said once more.
     for (const d of alerts) {
+      const when = d.inHouse ? 'is staying now' : d.checkin ? 'arrives today' : `arrives ${short(d.arrival)}`;
+      if (d.run) {
+        // Door codes as a whole have stopped being kept up to date: once per spell, whoever the next guest is.
+        if (pending('door', `run:${d.run}`)) out.push({ title: 'Door codes aren\'t updating', message: `${d.problem}\nNext: ${d.guest || 'guest'} ${when}.`, tags: ['key', 'warning'], priority: 4,
+          click: link('/#/locks'), refs: [['door', `run:${d.run}`]], time: now });
+        continue;
+      }
       const ref = `${d.id}:${d.arrival}${d.checkin ? ':checkin' : ''}`;
       if ((d.firstSeen && at(d.firstSeen) > now - 30 * 60e3) || !pending('door', ref)) continue;
-      const when = d.inHouse ? 'is staying now' : d.checkin ? 'arrives today' : `arrives ${short(d.arrival)}`;
       out.push({ title: `Door code problem: ${d.guest || 'guest'} ${when}`, message: d.problem, tags: ['key', 'warning'], priority: 4,
         click: link('/#/locks'), refs: [['door', ref]], time: now });
     }

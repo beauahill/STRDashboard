@@ -16,7 +16,7 @@ import { feedToken, icsForRoom, turnovers } from './cleaning.js';
 import { FIELDS as LISTING_FIELDS, fetchListing, diffListing, saveListing, listingLog } from './listing.js';
 import { analytics } from './analytics.js';
 import { CATEGORIES, CHANNELS, moneySettings, saveMoneySettings, saveExpense, deleteExpense, receiptOf, listExpenses, pnl, payouts, markPayout, taxReport } from './money.js';
-import { guideSettings, saveGuide, guideFor, renderGuide, bookingForToken, saveCheckin, checkinId, pruneCheckins, regenerateLinks, guideOverview } from './guide.js';
+import { guideSettings, saveGuide, guideFor, renderGuide, bookingForToken, saveCheckin, checkinId, pruneCheckins, regenerateLinks, guideOverview, checkinAllowed } from './guide.js';
 import { siteSettings, saveSite, siteFor, listPhotos, addPhoto, updatePhotos, importBeds24Photos, photo, availability, renderSite, renderTerms, applyPreset, PRESET_NAME } from './site.js';
 import {
   ROLES as HA_ROLES, haConfigured, haClient, connectHA, disconnectHA, discover, saveEntities, saveHASettings, pollHA, runClimate, homeStatus, homeBrief,
@@ -31,7 +31,7 @@ import { scoutStatus, saveScoutSettings, scanEvents, listSuggestions, addSuggest
 import { aiStatus, saveKey, saveAiSettings, cacheListing, draftReply, writeListing, reviewPricing, askData } from './ai.js';
 import {
   seedAutomations, listAutomations, saveAutomation, setEnabled, deleteAutomation, describe, runAutomations, upcoming,
-  skipSend, history, previewFor,
+  skipSend, history, previewFor, automationIssues, markManualSent,
 } from './automations.js';
 import {
   pricingSettings, savePricingSettings, seedEvents, listEvents, saveEvent, deleteEvent, recommend, pendingChanges,
@@ -473,6 +473,12 @@ async function api(req, res, url) {
       if (!Number(automationId) || !Number(bookingId)) return send(res, 400, { error: 'automationId and bookingId are required.' });
       skipSend(db, Number(automationId), Number(bookingId)); return send(res, 200, { ok: true });
     }
+    case 'POST /api/automations/manual-sent': {
+      // The owner emailed or texted a message Beds24 couldn't deliver (a direct booking): it stops asking for attention.
+      const { automationId, bookingId, key } = await readJson(req);
+      if (!Number(automationId) || !Number(bookingId)) return send(res, 400, { error: 'automationId and bookingId are required.' });
+      markManualSent(db, Number(automationId), Number(bookingId), typeof key === 'string' ? key : ''); return send(res, 200, { ok: true });
+    }
     case 'POST /api/automations/preview': { const { body, bookingId } = await readJson(req); return send(res, 200, previewFor(db, body, Number(bookingId))); }
     case 'POST /api/automations/run': return send(res, 200, (await runAutomationsSafely()) || { skipped: true });
     case 'POST /api/property-vars': { const { propertyId, vars } = await readJson(req); return send(res, 200, savePropertyVars(db, Number(propertyId), vars)); }
@@ -745,12 +751,9 @@ async function api(req, res, url) {
     case 'GET /api/summary': {
       const sum = summary(db, localToday(doorSettings(db).tz), prop);
       sum.home = homeBrief(db);
-      // Automated messages that failed recently, or are stuck waiting past their send time, need a look.
-      sum.automationIssues = db.prepare(`SELECT s.status, s.error, a.name automation, b.guest_name FROM automation_sends s
-        JOIN automations a ON a.id = s.automation_id LEFT JOIN bookings b ON b.id = s.booking_id
-        WHERE (s.status = 'failed' AND s.updated_at >= ?) OR (s.status = 'waiting' AND s.scheduled_at <= ?)
-        ORDER BY s.updated_at DESC LIMIT 5`).all(new Date(Date.now() - 7 * 86400e3).toISOString(), new Date(Date.now() - 3600e3).toISOString());
-      // Nights the rate guard couldn't price, or that sit below last year's rate.
+      // Automated messages to send by hand, that failed recently, or are stuck waiting past their send time, need a look.
+      sum.automationIssues = automationIssues(db);
+      // Nights the rate guard couldn't price, or that sit below their year-earlier rate.
       if (beds24.connected) sum.rateGuard = guardNotices(db, sum.today).filter(n => n.dashboard);
       if (doorSettings(db).auto) {
         sum.doors = doorCodesFor(db, [...sum.arrivals, ...sum.inHouse, ...sum.upcoming].map(b => b.id));
@@ -814,6 +817,8 @@ const server = createServer(async (req, res) => {
       const bookingId = bookingForToken(db, gm[1]);
       if (bookingId == null) return send(res, 404, 'Not found', 'text/plain');
       if (gm[2] && req.method === 'POST') {
+        // Refused before the upload is read: a link must not be a way to pour photos into the server.
+        if (!checkinAllowed(bookingId, clientIp(req))) throw Object.assign(new Error('Too many tries. Please wait ten minutes and try again.'), { status: 429, dropBody: true });
         const body = await readJson(req, 8e6);
         saveCheckin(db, bookingId, body, { ip: clientIp(req), userAgent: req.headers['user-agent'] });
         return send(res, 200, { ok: true });
