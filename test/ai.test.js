@@ -5,10 +5,10 @@ import { fakeAnthropic } from './fake-anthropic.js';
 import { MODEL, aiStatus, saveKey, saveAiSettings, cacheListing, draftReply, writeListing, reviewPricing, askData, dataTools, ask, clientOptions } from '../server/ai.js';
 import { savePricingSettings } from '../server/pricing.js';
 import { saveReply } from '../server/messages.js';
-import { localToday } from '../server/doors.js';
 import { addDays } from '../server/sync.js';
 
 const KEY = 'sk-ant-api03-test-key-abcdefghijklmnop';
+const TODAY = '2026-10-12';   // every test passes its own date: nothing here reads the clock for one
 
 function setup() {
   const db = openDb();
@@ -59,10 +59,9 @@ test('draft reply: request shape, stay details, access details only for confirme
   saveAiSettings(db, { notes: { 1: 'Parking: two spots in the driveway. No dogs. Sign off as Sam.' } });
   cacheListing(db, { id: 1, propertyText: { houseRules: 'Quiet hours 10pm to 7am', directions: 'Take exit 313' }, rooms: [] });
   saveReply(db, { title: 'Wi-Fi', body: 'The Wi-Fi password is {wifi_password}.' });
-  const today = localToday('America/Denver');
-  db.prepare('UPDATE bookings SET arrival = ?, departure = ? WHERE id = 1').run(addDays(today, 2), addDays(today, 4));   // close enough for access details
+  db.prepare('UPDATE bookings SET arrival = ?, departure = ? WHERE id = 1').run(addDays(TODAY, 2), addDays(TODAY, 4));   // close enough for access details
 
-  const r = await draftReply(db, 1, { instructions: 'Mention the garage too' });
+  const r = await draftReply(db, 1, { instructions: 'Mention the garage too', today: TODAY });
   assert.match(r.text, /^Draft for:/);
   const [req] = messagesCalls(f);
   assert.equal(req.body.model, 'claude-opus-5-5');
@@ -78,7 +77,7 @@ test('draft reply: request shape, stay details, access details only for confirme
   }
   assert.ok(!content.includes('555 0142'), 'guest phone number is not sent');
 
-  await draftReply(db, 2);
+  await draftReply(db, 2, { today: TODAY });
   const inquiry = messagesCalls(f)[1].body.messages[0].content;
   assert.match(inquiry, /inquiry \(not booked\)/);
   assert.ok(inquiry.includes('Do you allow dogs?'));
@@ -130,14 +129,14 @@ test('pricing review sends settings, events and the nights to review', async t =
   await assert.rejects(reviewPricing(db, 10), /Set a base price/);
   savePricingSettings(db, 10, { base: 180 });
   db.exec("INSERT INTO pricing_events(name,start_date,end_date,pct,min_stay,source) VALUES('UW vs Boise State','2026-10-23','2026-10-24',40,2,'schedule')");
-  await reviewPricing(db, 10);
+  await reviewPricing(db, 10, { today: TODAY });
   const content = messagesCalls(f)[0].body.messages[0].content;
   assert.match(content, /"base":180/);
   assert.match(content, /UW vs Boise State \(\+40%, min stay 2\)/);
   assert.match(content, /2026-10-16 Fri booked \(Airbnb\)/);
   assert.match(content, /Review the next 90 days/);
   assert.ok(!content.includes('"auto"'), 'auto-pricing internals are left out');
-  await reviewPricing(db, 10, { date: '2026-10-23' });
+  await reviewPricing(db, 10, { date: '2026-10-23', today: TODAY });
   assert.match(messagesCalls(f)[1].body.messages[0].content, /Explain the price for 2026-10-23/);
 });
 
@@ -197,7 +196,7 @@ test('draft reply reads the listing from Beds24 when there is no recent copy, an
   assert.equal(gets, 1, 'a copy under a day old is reused');
   // Make the copy stale, then have Beds24 fail: the old copy is still used and the draft still works.
   const cached = JSON.parse(db.prepare("SELECT value FROM settings WHERE key = 'listing_cache_1'").get().value);
-  setSetting(db, 'listing_cache_1', JSON.stringify({ ...cached, cachedAt: '2026-01-01T00:00:00Z' }));
+  setSetting(db, 'listing_cache_1', JSON.stringify({ ...cached, cachedAt: new Date(Date.parse(cached.cachedAt) - 2 * 86400e3).toISOString() }));
   fail = true;
   await draftReply(db, 1, { client });
   assert.equal(gets, 2);
@@ -220,22 +219,33 @@ test('draft prompts carry only the property details the host hands out, and acce
   const f = await withFake(t);
   const db = setup();
   await saveKey(db, KEY);
-  const today = localToday('America/Denver');
-  setSetting(db, 'vars_1', JSON.stringify({ wifi_password: 'cowboys2026', alarm_code: '7781' }));
+  const today = TODAY;
+  setSetting(db, 'vars_1', JSON.stringify({ wifi_password: 'cowboys2026', alarm_code: '7781', gate_code: '4455', street_address: '12 Elm St' }));
   saveReply(db, { title: 'Wi-Fi', body: 'The Wi-Fi password is {wifi_password}.' });   // alarm_code is in no template
+  saveReply(db, { title: 'Arrival', body: 'We are at {street_address}. The gate code is {gate_code}.' });
+  cacheListing(db, { id: 1, propertyText: { houseRules: 'Quiet hours 10pm to 7am', directions: 'Take exit 313' }, rooms: [] });
   db.prepare('UPDATE bookings SET arrival = ?, departure = ? WHERE id = 1').run(addDays(today, 60), addDays(today, 62));
   db.prepare("INSERT INTO messages(id,booking_id,source,body,time,read) VALUES(3,1,'internalNote','Left the place a mess last time','2026-10-10T16:00:00Z',1)").run();
-  await draftReply(db, 1);
+  await draftReply(db, 1, { today });
   const far = messagesCalls(f)[0].body.messages[0].content;
   assert.ok(far.includes('wifi password: cowboys2026'));
-  for (const s of ['7781', 'alarm', 'Door code']) assert.ok(!far.includes(s), `two months out, the prompt leaves out ${s}`);
+  for (const s of ['7781', 'alarm', 'Door code', '4455', '12 Elm St', 'exit 313']) assert.ok(!far.includes(s), `two months out, the prompt leaves out ${s}`);
   assert.match(far, /<host_notes>\n[^]*never quote[^]*Left the place a mess last time[^]*<\/host_notes>/);
   assert.ok(!/<conversation>[^]*mess last time/.test(far), 'private notes are not part of the conversation');
   db.prepare('UPDATE bookings SET arrival = ?, departure = ? WHERE id = 1').run(addDays(today, 2), addDays(today, 4));
-  await draftReply(db, 1);
+  await draftReply(db, 1, { today });
   const soon = messagesCalls(f)[1].body.messages[0].content;
   assert.ok(soon.includes('Door code: 0142') && soon.includes('wifi password: cowboys2026'), 'two days out: door code and Wi-Fi');
+  assert.ok(soon.includes('gate code: 4455') && soon.includes('street address: 12 Elm St') && soon.includes('exit 313'), 'and the other ways in');
   assert.ok(!soon.includes('7781'), 'still no alarm code');
+  // On the day they leave the guest is still in the house; the day after, the ways in are no longer handed over.
+  db.prepare('UPDATE bookings SET arrival = ?, departure = ? WHERE id = 1').run(addDays(today, -3), today);
+  await draftReply(db, 1, { today });
+  assert.ok(messagesCalls(f)[2].body.messages[0].content.includes('Door code: 0142'), 'checkout day: still a guest');
+  db.prepare('UPDATE bookings SET arrival = ?, departure = ? WHERE id = 1').run(addDays(today, -3), addDays(today, -1));
+  await draftReply(db, 1, { today });
+  const gone = messagesCalls(f)[3].body.messages[0].content;
+  for (const s of ['Door code', '4455', '12 Elm St', 'exit 313']) assert.ok(!gone.includes(s), `after checkout, the prompt leaves out ${s}`);
 });
 
 test('the scout gets a long timeout and no retry; a timed-out request is sent once and recorded as unknown spend', async t => {
