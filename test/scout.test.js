@@ -201,3 +201,9 @@ test('a named match under another name is a correction only when the nights are 
   assert.deepEqual(r, { found: 1, added: 1, updated: 0, skipped: 0 });
   assert.equal(listSuggestions(db)[0].replaces_event_id, null, 'three months off with another name: a new event, not a correction of the commencement');
 });
+
+test('a reported date that is not on the calendar is skipped', () => {
+  const db = setup();
+  const r = store(db, [ev({ name: 'Impossible', first_night: '2026-11-30', last_night: '2026-11-31' }), ev({ name: 'Also impossible', first_night: '2027-02-29', last_night: '2027-03-01' })], { today: TODAY, end: '2027-04-14' });
+  assert.deepEqual(r, { found: 2, added: 0, updated: 0, skipped: 2 });
+});

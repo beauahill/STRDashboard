@@ -3,7 +3,7 @@
 // gap nights) so every number can be explained. Prices are pushed to Beds24 only when the owner applies
 // them, or daily if auto-pricing is switched on.
 import { getSetting, setSetting } from './db.js';
-import { addDays, diffDays } from './sync.js';
+import { addDays, diffDays, iso } from './sync.js';
 import { syncCalendar, readDays } from './rates.js';
 import { localToday } from './doors.js';
 import { demandSignals } from './demand.js';
@@ -28,19 +28,29 @@ export const PRICING_DEFAULTS = {
 
 export function pricingSettings(db, roomId) {
   const raw = getSetting(db, `pricing_${roomId}`);
-  return { ...PRICING_DEFAULTS, ...(raw ? JSON.parse(raw) : {}) };
+  const s = { ...PRICING_DEFAULTS, ...(raw ? JSON.parse(raw) : {}) };
+  // Only the base, floor and ceiling may be empty. An empty value saved for anything else (older versions allowed
+  // it) would switch that rule off or worse, so it reads as the default.
+  for (const k of Object.keys(PRICING_DEFAULTS)) if (s[k] == null) s[k] = PRICING_DEFAULTS[k];
+  return s;
 }
+
+const LABELS = { rounding: 'Round to', minStay: 'Usual minimum stay',
+  lastMinuteDays: 'Last-minute days out', lastMinutePct: 'Last-minute % off', farOutDays: 'Far ahead days', farOutPct: 'Far ahead %',
+  pacingMax: 'Booking pace %', gapPct: 'Gap nights %', demandStepPct: 'Demand signals % per inquiry', demandMax: 'Demand signals maximum %',
+  autoHorizon: 'Auto-pricing days ahead', autoThreshold: 'Auto-pricing "only if off by"', autoMaxChangePct: 'Auto-pricing max % change per day' };
 
 export function savePricingSettings(db, roomId, input) {
   if (!db.prepare('SELECT 1 FROM rooms WHERE id = ? AND id > 0').get(roomId)) throw userError('Choose a room that exists in Beds24.');
   const s = { ...pricingSettings(db, roomId) };
-  const num = (k, lo, hi, int = false) => {
+  const num = (k, lo, hi, int = false, nullable = false) => {
     if (input[k] === undefined) return;
     const v = input[k] === '' || input[k] === null ? null : Number(input[k]);
+    if (v === null && !nullable) throw userError(`${LABELS[k]} can't be empty: enter a number from ${lo} to ${hi}.`);
     if (v !== null && !(Number.isFinite(v) && v >= lo && v <= hi && (!int || Number.isInteger(v)))) throw userError(`${k} must be between ${lo} and ${hi}.`);
     s[k] = v;
   };
-  num('base', 10, 100000); num('min', 10, 100000); num('max', 10, 100000);
+  num('base', 10, 100000, false, true); num('min', 10, 100000, false, true); num('max', 10, 100000, false, true);
   num('rounding', 1, 50, true); num('lastMinuteDays', 0, 60, true); num('lastMinutePct', -60, 0);
   num('farOutDays', 14, 730, true); num('farOutPct', 0, 50); num('pacingMax', 0, 30); num('gapPct', -60, 0);
   num('minStay', 1, 30, true); num('autoHorizon', 7, 365, true); num('autoThreshold', 0, 500); num('autoMaxChangePct', 5, 100);
@@ -115,7 +125,7 @@ export function seedEvents(db, today) {
 export const listEvents = db => db.prepare('SELECT * FROM pricing_events ORDER BY start_date').all();
 
 export function saveEvent(db, e, { source = null } = {}) {
-  const isDate = s => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s));
+  const isDate = s => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s)) && iso(Date.parse(s)) === s;
   const name = (e.name || '').trim();
   if (!name) throw userError('Give the event a name.');
   if (!isDate(e.start_date) || !isDate(e.end_date) || e.end_date < e.start_date) throw userError('Choose the first and last night of the event.');
@@ -186,15 +196,17 @@ export function recommend(db, roomId, { start, days = 365, today } = {}) {
   if (!s.base) return { settings: s, nights: [], needsBase: true };
   const end = addDays(start, days);
   const current = new Map(readDays(db, roomId, start, days).map(d => [d.date, d]));
-  const events = db.prepare('SELECT * FROM pricing_events WHERE end_date >= ? AND start_date < ?').all(start, end);
+  // Events from today to past the end of the window: the gap scan below covers all of that.
+  const events = db.prepare('SELECT * FROM pricing_events WHERE end_date >= ? AND start_date < ?').all(today, addDays(end, 30));
   const pace = s.pacing ? monthlyPace(db, roomId, today, Math.ceil(diffDays(today, end) / 30) + 1) : {};
   const signals = demandSignals(db, roomId, today, s);
   const eventOn = d => events.filter(e => e.start_date <= d && e.end_date >= d).sort((a, b) => b.pct - a.pct)[0];
   const demandOf = d => signals.score(d, { event: eventOn(d), pace: pace[d.slice(0, 7)] });
 
   // Gap nights: a run of free nights between two stays (or between today and the next stay) that is shorter
-  // than the usual minimum stay can't be booked as things stand, so it gets a discount and a matching minimum.
-  // The scan always starts today, so the edge of the viewed window is never mistaken for a stay.
+  // than the minimum stay (the usual one, or an event's longer one) can't be booked as things stand, so it gets a
+  // discount and a matching minimum. The scan always starts today, so the edge of the viewed window is never
+  // mistaken for a stay.
   const occupied = new Set();
   const stays = db.prepare(`SELECT arrival, departure FROM bookings WHERE room_id = ? AND status IN (${ACTIVE.map(() => '?').join(',')})
     AND departure > ? AND arrival < ? ORDER BY arrival`).all(roomId, ...ACTIVE, today, addDays(end, 30));
@@ -202,9 +214,11 @@ export function recommend(db, roomId, { start, days = 365, today } = {}) {
   for (const b of stays) for (let d = b.arrival; d < b.departure; d = addDays(d, 1)) occupied.add(d);
   const gapLen = new Map();
   let run = [];
+  const minStayOn = d => Math.max(s.minStay, eventOn(d)?.min_stay || 0);
   const closeRun = boundedRight => {
     // A run only counts as a gap if something follows it (a stay), so open-ended availability isn't discounted.
-    if (boundedRight && run.length && run.length < s.minStay) for (const d of run) gapLen.set(d, run.length);
+    // It's a gap when no arrival night in it leaves room for that night's minimum stay.
+    if (boundedRight && run.length && !run.some((d, i) => minStayOn(d) <= run.length - i)) for (const d of run) gapLen.set(d, run.length);
     run = [];
   };
   for (let d = today; d < addDays(end, 30); d = addDays(d, 1)) {
@@ -239,7 +253,7 @@ export function recommend(db, roomId, { start, days = 365, today } = {}) {
 
     const notes = [];
     const price = limitPrice(factors.slice(1).reduce((v, f) => v * (1 + f.pct / 100), s.base), s, notes);
-    const minStay = gap ? gap : Math.max(s.minStay, ev?.min_stay || 0);
+    const minStay = gap ? gap : minStayOn(d);
     nights.push({ date: d, price, minStay, factors, notes, event: ev?.name || null, gap: gap || null,
       current: cur?.price ?? null, currentMinStay: cur?.minStay ?? null, demand: demandOf(d) });
   }
@@ -260,9 +274,14 @@ export function pendingChanges(rec, { threshold = 0, includeMinStay = true, maxC
     if (maxChangePct != null && n.current) {
       const lo = n.current * (1 - maxChangePct / 100), hi = n.current * (1 + maxChangePct / 100);
       if (price < lo || price > hi) {
-        const step = rec.settings?.rounding || 1;
+        const step = rec.settings?.rounding || 1, up = n.price > n.current;
         price = Math.min(hi, Math.max(lo, price));
-        price = price > n.current ? Math.floor(price / step) * step : Math.ceil(price / step) * step;
+        price = up ? Math.floor(price / step) * step : Math.ceil(price / step) * step;
+        // A cap smaller than the rounding step would round back to today's price (never moving) or past it (the wrong
+        // way): take one rounding step towards the recommendation instead, never past it.
+        if (up ? price <= n.current : price >= n.current) {
+          price = up ? Math.min(n.price, (Math.floor(n.current / step) + 1) * step) : Math.max(n.price, (Math.ceil(n.current / step) - 1) * step);
+        }
         price = limitPrice(price, rec.settings || {});
       }
       if (price === n.current && !minDiff) return [];
@@ -279,9 +298,10 @@ export async function applyNightly(db, client, roomId, changes, { label = 'Prici
     if (c.date < today) throw userError('Past nights can\'t be changed.');
     if (!(c.price >= 1 && c.price <= 100000)) throw userError(`Invalid price for ${c.date}.`);
   }
+  changes = [...changes].sort((a, b) => a.date.localeCompare(b.date));
   const booked = new Set(readDays(db, roomId, changes[0].date, diffDays(changes[0].date, changes.at(-1).date) + 1)
     .filter(d => d.booking || d.blocked).map(d => d.date));
-  changes = changes.filter(c => !booked.has(c.date)).sort((a, b) => a.date.localeCompare(b.date));
+  changes = changes.filter(c => !booked.has(c.date));
   if (!changes.length) return { applied: 0, warnings: ['Those nights are booked or blocked now.'] };
 
   const ranges = [];
@@ -305,6 +325,8 @@ export async function applyNightly(db, client, roomId, changes, { label = 'Prici
     const now = new Map(readDays(db, roomId, first, diffDays(first, last) + 1).map(d => [d.date, d]));
     const off = changes.filter(c => now.get(c.date)?.price !== c.price);
     if (off.length) warnings.push(`Beds24 shows a different price for ${off.length} night${off.length === 1 ? '' : 's'} (first: ${off[0].date}).`);
+    const offMin = changes.filter(c => c.minStay != null && now.get(c.date)?.minStay !== c.minStay);
+    if (offMin.length) warnings.push(`Beds24 shows a different minimum stay for ${offMin.length} night${offMin.length === 1 ? '' : 's'} (first: ${offMin[0].date}).`);
   } catch (e) { warnings.push(`Sent, but re-checking Beds24 failed: ${e.message}`); }
   log.run(at, roomId, first, last, changes.length, summary, 1, warnings.join(' ') || null);
   return { applied: changes.length, ranges: ranges.length, warnings };
@@ -349,13 +371,25 @@ export async function autoPrice(db, client, today, now = Date.now()) {
   return results;
 }
 
-/** Suggest a base price and monthly/weekday adjustments from the last two years of the room's own stays. */
-export function suggestFromHistory(db, roomId, today) {
-  const rows = db.prepare(`SELECT arrival, departure, nights, price FROM bookings WHERE room_id = ? AND status IN ('confirmed','new')
+/** The room's cleaning fee in the last copy of the listing read from Beds24 (the Listing page keeps one), or null. */
+function cleaningFeeOf(db, roomId) {
+  const pid = db.prepare('SELECT property_id FROM rooms WHERE id = ?').get(roomId)?.property_id;
+  try { return Number(JSON.parse(getSetting(db, `listing_cache_${pid}`) || 'null')?.rooms?.find(r => r.id === roomId)?.cleaningFee) || null; } catch { return null; }
+}
+
+/**
+ * Suggest a base price and monthly/weekday adjustments from the last two years of the room's own stays.
+ * Imported Guesty stays are stored as nightly fare plus cleaning fee, and the cleaning fee isn't part of the nightly
+ * price: when the room's cleaning fee is known it's taken off each of them first; `includesCleaning` says it wasn't.
+ */
+export function suggestFromHistory(db, roomId, today, { cleaningFee = cleaningFeeOf(db, roomId) } = {}) {
+  const rows = db.prepare(`SELECT arrival, departure, nights, price, source FROM bookings WHERE room_id = ? AND status IN ('confirmed','new')
     AND price > 0 AND nights > 0 AND departure <= ? AND arrival >= ?`).all(roomId, today, addDays(today, -730));
   const byMonth = Array.from({ length: 12 }, () => []), byDow = Array.from({ length: 7 }, () => []), all = [];
+  const imported = rows.some(b => b.source === 'guesty'), fee = imported && cleaningFee > 0 ? cleaningFee : 0;
   for (const b of rows) {
-    const rate = b.price / b.nights;
+    const rate = (b.price - (b.source === 'guesty' ? fee : 0)) / b.nights;
+    if (!(rate > 0)) continue;
     for (let d = b.arrival; d < b.departure; d = addDays(d, 1)) {
       byMonth[+d.slice(5, 7) - 1].push(rate); byDow[new Date(d + 'T00:00:00Z').getUTCDay()].push(rate); all.push(rate);
     }
@@ -371,5 +405,5 @@ export function suggestFromHistory(db, roomId, today) {
   const weekdayAvg = avg(weekday.length ? weekday : all);
   const dow = byDow.map((m, i) => (m.length >= 6 ? r5((avg(m) / weekdayAvg - 1) * 100) : PRICING_DEFAULTS.dow[i]));
   return { enough: true, nights: all.length, base, season, dow, adr: Math.round(overall),
-    monthAdr: byMonth.map(m => (m.length ? Math.round(avg(m)) : null)) };
+    monthAdr: byMonth.map(m => (m.length ? Math.round(avg(m)) : null)), cleaningFee: fee || null, includesCleaning: imported && !fee };
 }

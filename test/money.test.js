@@ -124,3 +124,44 @@ test('a payout marked received with no date gets the property\'s date, not the U
   try { assert.equal(markPayout(db, 2, { amount: 380 }).receivedOn, '2026-12-24'); } finally { Date.now = realNow; }
   assert.equal(db.prepare('SELECT received_on FROM payouts_received WHERE booking_id = 2').get().received_on, '2026-12-24');
 });
+
+test('the year\'s totals come from the exact amounts, and every row adds up as shown', () => {
+  const db = openDb();
+  db.exec("INSERT INTO properties(id,name) VALUES(500,'Laramie Retreat'); INSERT INTO rooms(id,property_id,name) VALUES(600,500,'Whole house');");
+  // Forty week-long stays that each straddle a month end, with awkward cents.
+  const stays = Array.from({ length: 40 }, (_, i) => ({ id: i + 1, propertyId: 500, roomId: 600, status: 'confirmed', channel: i % 2 ? 'airbnb' : 'booking',
+    arrival: `2026-${String(1 + (i % 11)).padStart(2, '0')}-27`, departure: `2026-${String(2 + (i % 11)).padStart(2, '0')}-03`, price: 1000.01 + i * 33.33, commission: 31.07 }));
+  upsertBookings(db, stays);
+  saveExpense(db, { date: '2026-03-03', category: 'Supplies', amount: 19.99 });
+  const cents = v => Math.round(v * 100);
+  const gross = stays.reduce((a, b) => a + cents(b.price), 0), fees = 40 * 3107;
+  const p = pnl(db, 2026, { today: '2026-12-16' });
+  assert.equal(cents(p.total.gross), gross, 'the sum of the bookings, to the cent');
+  assert.equal(cents(p.total.fees), fees);
+  assert.equal(cents(p.total.net), gross - fees, 'net is exactly gross minus fees');
+  assert.equal(cents(p.total.profit), gross - fees - 1999);
+  for (const m of p.months) {
+    assert.equal(cents(m.net), cents(m.gross) - cents(m.fees), `${m.month}: net = gross - fees`);
+    assert.equal(cents(m.profit), cents(m.net) - cents(m.expenses), `${m.month}: profit = net - expenses`);
+  }
+  saveMoneySettings(db, { taxes: [{ name: 'Lodging', pct: 7 }] });
+  const t = taxReport(db, 2026);
+  const owed = stays.filter((_, i) => i % 2 === 0).reduce((a, b) => a + cents(b.price), 0);   // Booking.com doesn't remit
+  assert.equal(cents(t.total.owner), owed);
+  assert.equal(cents(t.total.due), Math.round(owed * 0.07), '7% of the revenue shown');
+  assert.equal(cents(t.quarters.reduce((a, q) => a + q.owner, 0)), owed);
+  assert.throws(() => taxReport(db, 'abc'), /Choose a year/);
+});
+
+test('dates that aren\'t on the calendar are refused', () => {
+  const db = setup();
+  assert.throws(() => saveExpense(db, { date: '2026-02-30', category: 'Other', amount: 5 }), /expense date/);
+  assert.throws(() => saveExpense(db, { date: '2026-13-01', category: 'Other', amount: 5 }), /expense date/);
+  assert.throws(() => saveExpense(db, { date: '2026-01-31', category: 'Other', amount: 5, repeat: 'monthly', until: '2026-99-99' }), /"Until" must be a date/);
+  assert.throws(() => saveExpense(db, { date: '2026-01-31', category: 'Other', amount: 5, repeat: 'monthly', until: '2026-06-31' }), /"Until" must be a date/);
+  assert.ok(saveExpense(db, { date: '2028-02-29', category: 'Other', amount: 5, repeat: 'monthly', until: '2028-12-31' }), 'a leap day is fine');
+  assert.equal(markPayout(db, 1, { amount: 291, receivedOn: '2026-02-01' }).receivedOn, '2026-02-01');
+  const realNow = Date.now;
+  Date.now = () => Date.parse('2026-03-05T18:00:00Z');
+  try { assert.equal(markPayout(db, 1, { amount: 291, receivedOn: '2026-99-99' }).receivedOn, '2026-03-05', 'an impossible date falls back to today, like no date'); } finally { Date.now = realNow; }
+});

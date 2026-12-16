@@ -151,7 +151,7 @@ export function sameEvent(a, b) {
 const overlaps = (a1, a2, b1, b2) => a1 <= b2 && b1 <= a2;
 // The same event on other dates (a corrected or estimated date) is usually within a few weeks; a year apart it's next year's.
 const near = (a1, a2, b1, b2) => overlaps(a1, a2, b1, b2) || Math.abs(diffDays(a1, b1)) <= 45;
-const isDate = s => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s + 'T00:00:00Z'));
+const isDate = s => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s + 'T00:00:00Z')) && addDays(s, 0) === s;   // a real calendar date, not 2026-11-31
 
 /** Check, de-duplicate and save what the scout reported. */
 export function store(db, events, { today, end, existing = listEvents(db), foundAt = new Date().toISOString() }) {
