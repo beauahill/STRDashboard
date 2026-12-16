@@ -4,7 +4,7 @@
 // night, Beds24 (or the channel) falls back to whatever default it holds, and a graduation weekend can be gone at a
 // Tuesday-in-February price before anyone looks. So once a day the guard looks further ahead than any channel sells
 // (18 months by default) and gives every night that has newly come into its view the Pricing page's price, which is
-// never below what the same night earned last year (see lastYearRates in pricing.js). It only ever fills in or raises.
+// never below the rate of the same night a year earlier (see lastYearRates in pricing.js). It only fills in or raises.
 //
 // Nights that were already in view when the guard first ran are the owner's own prices: those are never changed
 // automatically, only listed for review, with one button to raise them.
@@ -28,7 +28,7 @@ function shortfall(n, s) {
   if (n.booked || n.blocked) return null;
   if (!(n.current > 0)) return { kind: 'missing', why: 'No price in Beds24' };
   if (n.price - n.current < Math.max(s.rounding || 1, n.price * TOLERANCE)) return null;
-  if (n.lastYear?.held) return { kind: 'lastYear', why: `Below last year's ${usd(n.lastYear.rate)}` };
+  if (n.lastYear?.held) return { kind: 'lastYear', why: `${usd(n.lastYear.rate)} ${n.lastYear.kind === 'booked' ? 'paid' : 'listed'} a year earlier` };
   if (n.event) return { kind: 'event', why: n.event };
   return { kind: 'low', why: 'Below the recommended price' };
 }
@@ -36,13 +36,17 @@ function shortfall(n, s) {
 /** The Beds24 change that fixes a night: the recommended price, and its minimum stay when that is longer. */
 const fix = n => ({ date: n.date, price: n.price, ...(!(n.currentMinStay >= n.minStay) && { minStay: n.minStay }), before: n.current });
 
-/** Nights already in the guard's view whose price is missing or too low, for the owner to look at. */
+/**
+ * Nights already in the guard's view for the owner to look at: no price at all, or a price below the same night a
+ * year earlier or below an event's. (A price that is merely under the formula's is everyday pricing: the Pricing
+ * page's "Apply to Beds24" covers it.)
+ */
 function reviewList(rec, st, s, today) {
   const ack = st.ack || {};
   return rec.nights.filter(n => !st.through || n.date <= st.through).flatMap(n => {
     const p = shortfall(n, s);
-    // Close in, a price below the recommendation is everyday pricing (the Pricing page already shows it).
-    if (!p || (p.kind !== 'missing' && diffDays(today, n.date) < Math.max(s.lastYearDays, 30))) return [];
+    // Close in, the usual rules (last-minute, gap nights) are in charge.
+    if (!p || p.kind === 'low' || (p.kind !== 'missing' && diffDays(today, n.date) < Math.max(s.lastYearDays, 30))) return [];
     // Dismissed once: it comes back only if the recommendation has since gone up (a new event, say).
     if (ack[n.date] != null && n.price <= ack[n.date] * (1 + TOLERANCE)) return [];
     return [{ date: n.date, current: n.current, price: n.price, minStay: n.minStay, kind: p.kind, why: p.why, night: n }];
@@ -98,13 +102,12 @@ export async function rateGuard(db, client, today, { now = Date.now(), calendarE
       const acted = fresh.length ? {
         day: today, nights: out.applied, from: fresh[0].n.date, to: fresh.at(-1).n.date, warnings: out.warnings,
         filled: fresh.filter(x => x.p.kind === 'missing').length,
-        // The ones worth a phone notification: a real price was sitting there, lower than it should be.
-        raised: fresh.filter(x => x.p.kind !== 'missing').slice(0, 40).map(x => ({ date: x.n.date, from: x.n.current, to: x.n.price, why: x.p.why, kind: x.p.kind })),
+        // A real price was sitting there, lower than it should be: the biggest catches first.
+        raised: fresh.filter(x => x.p.kind !== 'missing').sort((a, b) => (b.n.price - b.n.current) - (a.n.price - a.n.current)).slice(0, 40).map(x => ({ date: x.n.date, from: x.n.current, to: x.n.price, why: x.p.why, kind: x.p.kind })),
       } : st.acted;
       const ack = Object.fromEntries(Object.entries(st.ack || {}).filter(([d]) => d >= today));
-      // Nights already in view that have a reason to cost more (last year's rate, an event) or no price at all: the
-      // ones that are new on that list since the last run are worth one message to the phone.
-      const flagged = reviewList(rec, { ...st, through }, r.s, today).filter(x => x.kind !== 'low').map(x => x.date);
+      // The nights already in view that are new on the review list since the last run are worth one message to the phone.
+      const flagged = reviewList(rec, { ...st, through }, r.s, today).map(x => x.date);
       const news = flagged.filter(d => !(st.flagged || []).includes(d));
       save(db, r.id, { through: end > through ? end : through, day: today, at: new Date(now).toISOString(), acted, ack,
         flagged, flaggedNew: news.length ? { day: today, dates: news } : st.flaggedNew,
@@ -162,7 +165,7 @@ function describe(items, max = 4) {
 
 /**
  * What the owner should hear about: a guard that can't run, a default price it caught on a newly opened night, and
- * nights in view that sit below last year's rate or an event's price (or have no price). `dashboard` ones are shown
+ * nights in view that sit below the year-before rate or an event's price (or have no price). `dashboard` ones are shown
  * for as long as they are true; `push` ones go to the phone once (their `ref` changes only when there is news).
  */
 export function guardNotices(db, today) {
@@ -170,17 +173,18 @@ export function guardNotices(db, today) {
   for (const r of guarded(db)) {
     const st = state(db, r.id), s = r.s;
     if (st.error) out.push({ ref: `error:${r.id}:${today}`, roomId: r.id, level: 'bad', push: true, dashboard: true, title: `Rate guard isn't running for ${r.name}`, message: st.error });
-    if (st.acted?.day && st.acted.raised?.length && diffDays(st.acted.day, today) <= 1) {
+    // A default price caught on a night with a reason to cost more. (Topping up an ordinary night is routine: no message.)
+    const caught = st.acted?.day && diffDays(st.acted.day, today) <= 1 ? (st.acted.raised || []).filter(x => x.kind !== 'low').sort((a, b) => a.date.localeCompare(b.date)) : [];
+    if (caught.length) {
       out.push({ ref: `raised:${r.id}:${st.acted.day}`, roomId: r.id, level: 'info', push: true,
-        title: `Rate guard raised ${plural(st.acted.raised.length, 'newly opened night')}`,
-        message: `These came into the booking window priced too low at ${r.name}:\n${describe(st.acted.raised.map(x => ({ date: x.date, price: x.to, current: x.from, why: x.why })))}` });
+        title: `Rate guard raised ${plural(caught.length, 'newly opened night')}`,
+        message: `These came into the booking window priced too low at ${r.name}:\n${describe(caught.map(x => ({ date: x.date, price: x.to, current: x.from, why: x.why })))}` });
     }
     const days = (st.through ? Math.max(diffDays(today, st.through), 0) : BEDS24_WINDOW) + 1;
-    // Only the ones with a reason beyond "the formula says more" are worth interrupting anyone for.
-    const review = reviewList(recommend(db, r.id, { days, today }), st, s, today).filter(x => x.kind !== 'low');
+    const review = reviewList(recommend(db, r.id, { days, today }), st, s, today);
     const titled = list => {
       const ly = list.filter(x => x.kind === 'lastYear').length, miss = list.filter(x => x.kind === 'missing').length;
-      return ly ? `${plural(ly, 'night')} priced below last year's rate` : miss === list.length ? `${plural(miss, 'open night')} with no price` : `${plural(list.length, 'night')} priced below an event's rate`;
+      return ly ? `${plural(ly, 'night')} priced below the same night a year earlier` : miss === list.length ? `${plural(miss, 'open night')} with no price` : `${plural(list.length, 'night')} priced below an event's rate`;
     };
     if (review.length) out.push({ ref: `review:${r.id}`, roomId: r.id, level: 'warn', dashboard: true, count: review.length, title: titled(review), message: `${r.name}: ${describe(review, 3).replace(/\n/g, '; ')}` });
     const news = st.flaggedNew && diffDays(st.flaggedNew.day, today) <= 1 ? review.filter(x => st.flaggedNew.dates.includes(x.date)) : [];

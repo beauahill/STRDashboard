@@ -102,6 +102,8 @@ async function dashboard() {
   view.innerHTML = `
     ${s.automationIssues?.length ? `<div class="notice bad-notice"><b>Automated messages need attention</b> <a href="#/automations">Open Automations</a><ul>${s.automationIssues.map(i =>
       `<li>${esc(i.automation)} to ${esc(i.guest_name || 'a guest')}: ${esc(i.error || i.status)}</li>`).join('')}</ul></div>` : ''}
+    ${s.rateGuard?.length ? `<div class="notice ${s.rateGuard.some(n => n.level === 'bad') ? 'bad-notice' : ''}"><b>Prices need a look</b> <a href="#/pricing">Open Pricing</a><ul>${s.rateGuard.map(n =>
+      `<li>${esc(n.title)}${n.message ? `<br><span class="sub" style="color:inherit">${esc(n.message)}</span>` : ''}</li>`).join('')}</ul></div>` : ''}
     ${s.doorAlerts?.length ? `<div class="notice bad-notice"><b>Door codes need attention</b> <a href="#/locks">Open Locks</a><ul>${s.doorAlerts.map(a =>
       `<li>${esc(a.guest || 'Guest')} arriving ${fmtDate(a.arrival)}: ${esc(a.problem)}</li>`).join('')}</ul></div>` : ''}
     <div class="grid">
@@ -931,6 +933,31 @@ function kpiTiles(P) {
       <div class="sub">${recAvg != null ? `Recommended avg ${money(recAvg)}${curAvg != null ? ` · Beds24 avg ${money(curAvg)}` : ''}` : 'Fully booked'}</div></div></div>`;
 }
 
+// The rate guard's card: what it watches, what it last did, and the nights waiting for the owner's say-so.
+function guardPanel(P) {
+  const G = P.guard, S = P.settings;
+  if (!G || P.needsBase) return '';
+  const day = d => new Date(d + 'T00:00:00Z').toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+  const toggle = `<label><input type="checkbox" id="gon" ${S.guard ? 'checked' : ''}> <b>Rate guard</b>: price every night as it comes into the booking window</label>`;
+  if (!G.on) return `<div class="card"><h3>Rate guard</h3>${toggle}
+    <div class="notice" style="margin:8px 0 0">Off. A night nobody has priced sells at whatever default Beds24 or the channel holds, which is how a busy weekend goes at an ordinary rate.</div></div>`;
+  const a = G.acted, shown = G.review.slice(0, 8), n = G.review.length;
+  const kinds = [['lastYear', 'below the same night a year earlier'], ['event', 'below an event\'s rate'], ['missing', 'with no price']]
+    .filter(([k]) => G.counts[k]).map(([k, l]) => `${G.counts[k]} ${l}`).join(', ');
+  return `<div class="card"><h3>Rate guard</h3>${toggle}
+    <div class="sub">Looks ${G.horizon} days ahead, further than guests can book, so each night has its price before it opens: never less than the same night a year earlier. It only fills in or raises.
+      ${G.lastRun ? `Last checked ${fmtDate(G.lastRun.slice(0, 10))}; priced through ${day(G.through)}.` : P.canWrite ? 'First check runs with the next sync.' : ''}</div>
+    ${G.error ? `<div class="notice bad-notice" style="margin:8px 0 0"><b>Not running.</b> ${esc(G.error)}</div>` : ''}
+    ${G.farError ? `<div class="notice" style="margin:8px 0 0">Beds24 wouldn't return nights more than a year ahead (${esc(G.farError)}), so only the next 12 months are guarded.</div>` : ''}
+    ${a ? `<div class="sub" style="margin-top:6px">${fmtDate(a.day)}: priced ${a.nights} newly opened night${a.nights === 1 ? '' : 's'} (${fmtDate(a.from)}${a.to !== a.from ? ' to ' + fmtDate(a.to) : ''})${a.raised?.length ? `. <b>${a.raised.length}</b> had a price that was too low, e.g. ${day(a.raised[0].date)}: ${money(a.raised[0].from)} → ${money(a.raised[0].to)}` : ''}.${a.warnings?.length ? ` <span class="warn">${esc(a.warnings.join(' '))}</span>` : ''}</div>` : ''}
+    <hr>${n ? `<div><b>${n} night${n === 1 ? '' : 's'} already on sale to look at</b> <span class="sub">(${kinds})</span></div>
+      <div class="tscroll"><table class="pv"><tr><th>Night</th><th>Now</th><th>Would be</th><th>Why</th></tr>${shown.map(r => `<tr><td>${day(r.date)}</td><td>${r.current > 0 ? money(r.current) : '—'}</td><td><b>${money(r.price)}</b></td><td class="sub">${esc(r.why)}</td></tr>`).join('')}
+        ${n > shown.length ? `<tr><td colspan="4" class="sub">…and ${n - shown.length} more</td></tr>` : ''}</table></div>
+      <div class="toolbar" style="margin:8px 0 0"><button class="primary" id="graise" ${P.canWrite ? '' : 'disabled'}>Raise ${n === 1 ? 'it' : `all ${n}`}</button><button id="gdismiss">Leave them as they are</button></div>
+      <div class="sub">These were on sale before the guard first looked, so it won't change them without you. Raising never lowers a price or touches a booked night.</div>`
+    : '<div class="ok">Every open night in view has a price, and none is below the same night a year earlier or an event\'s rate.</div>'}</div>`;
+}
+
 function eventsPanel(P) {
   const S = P.scout, today = P.today, horizon = P.next90.at(-1)?.date || today;
   const sug = P.suggestions;
@@ -1048,6 +1075,7 @@ async function pricingView() {
         ${sel.notes.map(n => `<tr><td colspan="2" class="sub">${esc(n)}</td></tr>`).join('')}
         <tr><td><b>Recommended</b></td><td style="text-align:right"><b>${money(sel.price)}</b></td></tr>
         <tr><td>In Beds24 now</td><td style="text-align:right">${sel.current != null ? money(sel.current) : '—'}</td></tr>
+        ${sel.lastYear ? `<tr><td>Same night a year earlier <span class="sub">(${fmtDate(sel.lastYear.on)}, ${sel.lastYear.kind === 'booked' ? 'paid' : 'listed'})</span></td><td style="text-align:right">${money(sel.lastYear.rate)}</td></tr>` : ''}
         <tr><td>Minimum stay</td><td style="text-align:right">${sel.minStay} night${sel.minStay === 1 ? '' : 's'}${sel.currentMinStay != null && sel.currentMinStay !== sel.minStay ? ` <span class="sub">(now ${sel.currentMinStay})</span>` : ''}</td></tr></table></div>` : ''}
       ${eventsPanel(P)}
     </div></div>
@@ -1056,6 +1084,7 @@ async function pricingView() {
     ${signalsPanel(P)}
     <div class="card"><h3>Booking pace</h3><table class="pv"><tr><th>Month</th><th>Now</th><th>Last year</th><th>Adjust</th></tr>${paceRows}</table>
       <div class="sub">Compares how full each month is today with how full it was a year ago today. Ahead of last year → prices up; behind → down.</div></div>
+    ${guardPanel(P)}
     ${P.pending ? `<div class="card"><h3>Apply to Beds24</h3><table class="pv">
       ${pendRow('Next 30 days', P.pending.d30, 30)}${pendRow('Next 90 days', P.pending.d90, 90)}${pendRow('Next 12 months', P.pending.d365, 365)}</table>
       <label class="sub"><input type="checkbox" id="pmin" checked> Also set minimum stays (events and gap nights)</label>
@@ -1087,6 +1116,9 @@ async function pricingView() {
         <label class="sub">Gap nights: <input name="gapPct" type="number" max="0" value="${S.gapPct}" style="width:5em">%</label></div>
       <div class="toolbar" style="margin:0">
         <label class="sub"><input name="demand" type="checkbox" ${S.demand !== false ? 'checked' : ''}> Demand signals: +<input name="demandStepPct" type="number" min="0" max="25" value="${S.demandStepPct}" style="width:4em">% per inquiry or early booking nearby, up to <input name="demandMax" type="number" min="0" max="50" value="${S.demandMax}" style="width:4em">%</label></div>
+      <div class="toolbar" style="margin:0">
+        <label class="sub"><input name="lastYear" type="checkbox" ${S.lastYear ? 'checked' : ''}> Never start below the same night a year earlier; release <input name="lastYearDays" type="number" min="0" max="365" value="${S.lastYearDays}" style="width:5em"> days before it</label>
+        <label class="sub"><input name="guard" type="checkbox" ${S.guard ? 'checked' : ''}> Rate guard: price newly opened nights, looking <input name="guardHorizon" type="number" min="365" max="730" value="${S.guardHorizon}" style="width:5em"> days ahead</label></div>
       <div class="toolbar" style="margin:0"><span class="sub">Auto-pricing:</span>
         <label class="sub">next <input name="autoHorizon" type="number" min="7" max="365" value="${S.autoHorizon}" style="width:5em"> days</label>
         <label class="sub">only if off by $<input name="autoThreshold" type="number" min="0" value="${S.autoThreshold}" style="width:4em">+</label>
@@ -1177,6 +1209,23 @@ async function pricingView() {
       await pricingView();
     } catch (err) { if (err.message !== 'login') banner(err.message, true); b.disabled = false; b.textContent = 'Apply'; }
   });
+  if ($('#gon')) $('#gon').onchange = e => {
+    if (!e.target.checked && !confirm('Turn the rate guard off? Nights that come into the booking window will keep whatever price Beds24 or the channel gives them.')) { e.target.checked = true; return; }
+    act(() => api('/pricing/settings', { method: 'POST', body: { roomId: pr.room, guard: e.target.checked } }));
+  };
+  if ($('#graise')) $('#graise').onclick = async e => {
+    const n = P.guard.review.length, b = e.target;
+    if (!confirm(`Raise ${n} night${n === 1 ? '' : 's'} in Beds24 to the price shown? Nothing is lowered, and booked nights are not touched.`)) return;
+    b.disabled = true; b.textContent = 'Raising…';
+    try {
+      const r = await api('/pricing/guard', { method: 'POST', body: { roomId: pr.room, action: 'raise' } });
+      banner(`Raised ${r.applied} night${r.applied === 1 ? '' : 's'} in Beds24.${r.warnings.length ? ' ' + r.warnings.join(' ') : ''}`, r.warnings.length ? '' : 'ok');
+      await pricingView();
+    } catch (err) { if (err.message !== 'login') banner(err.message, true); b.disabled = false; b.textContent = 'Try again'; }
+  };
+  if ($('#gdismiss')) $('#gdismiss').onclick = () => {
+    if (confirm('Leave these nights at their current prices? They won\'t be listed again unless their recommended price goes up.')) act(() => api('/pricing/guard', { method: 'POST', body: { roomId: pr.room, action: 'dismiss' } }));
+  };
   if ($('#pauto')) $('#pauto').onchange = e => {
     if (e.target.checked && !confirm('Turn on auto-pricing? Every day, the app will send recommended prices for unbooked nights to Beds24, within the limits under Pricing rules.')) { e.target.checked = false; return; }
     act(() => api('/pricing/settings', { method: 'POST', body: { roomId: pr.room, auto: e.target.checked } }));
@@ -1191,6 +1240,7 @@ async function pricingView() {
       lastMinutePct: v('lastMinutePct'), lastMinuteDays: v('lastMinuteDays'), farOutPct: v('farOutPct'), farOutDays: v('farOutDays'),
       pacing: f.pacing.checked, pacingMax: v('pacingMax'), gapPct: v('gapPct'),
       demand: f.demand.checked, demandStepPct: v('demandStepPct'), demandMax: v('demandMax'),
+      lastYear: f.lastYear.checked, lastYearDays: v('lastYearDays'), guard: f.guard.checked, guardHorizon: v('guardHorizon'),
       autoHorizon: v('autoHorizon'), autoThreshold: v('autoThreshold'), autoMaxChangePct: v('autoMaxChangePct') } }));
   };
   $('#psuggest').onclick = async () => {

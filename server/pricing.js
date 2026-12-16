@@ -24,7 +24,7 @@ export const PRICING_DEFAULTS = {
   gapPct: -15, minStay: 2,
   demand: true, demandStepPct: 5, demandMax: 15,          // inquiries and early pickup: +step% each, at most max%
   auto: false, autoHorizon: 180, autoThreshold: 5, autoMaxChangePct: 25,
-  // A night never starts out below what the same night earned a year earlier; that floor holds until this many days out.
+  // A night never starts out below the rate of the same night a year earlier; that floor holds until this many days out.
   lastYear: true, lastYearDays: 90,
   // The rate guard prices nights as they come into the booking window (see rateguard.js), this many days ahead.
   guard: true, guardHorizon: 540,
@@ -42,7 +42,7 @@ export function pricingSettings(db, roomId) {
 const LABELS = { rounding: 'Round to', minStay: 'Usual minimum stay',
   lastMinuteDays: 'Last-minute days out', lastMinutePct: 'Last-minute % off', farOutDays: 'Far ahead days', farOutPct: 'Far ahead %',
   pacingMax: 'Booking pace %', gapPct: 'Gap nights %', demandStepPct: 'Demand signals % per inquiry', demandMax: 'Demand signals maximum %',
-  lastYearDays: 'Hold last year\'s rate until', guardHorizon: 'Rate guard days ahead',
+  lastYearDays: 'Days before the night that the year-before rate is released', guardHorizon: 'Rate guard days ahead',
   autoHorizon: 'Auto-pricing days ahead', autoThreshold: 'Auto-pricing "only if off by"', autoMaxChangePct: 'Auto-pricing max % change per day' };
 
 export function savePricingSettings(db, roomId, input) {
@@ -200,12 +200,13 @@ export function monthlyPace(db, roomId, today, months = 12) {
   return out;
 }
 
-// ---------- Last year's rates ----------
+// ---------- The year-before rates ----------
 /**
- * What each night in [start, start + days) earned a year earlier: the same weekday 52 weeks back, so a Saturday is
- * compared with a Saturday and a weekend event with its weekend. Two kinds of evidence, the higher one wins: what a
- * guest actually paid per night for a stay over that night, and the price the calendar showed for it. Imported Guesty
- * stays include the cleaning fee in their total, so it comes off first when the fee is known.
+ * What the same night a year earlier is worth, for each night in [start, start + days): the same weekday 52 weeks
+ * back, so a Saturday is compared with a Saturday and a weekend event with its weekend. Two kinds of evidence, the
+ * higher one wins: what a guest actually paid per night for a stay over that night, and the price the calendar holds
+ * for it. For a night more than a year ahead, "a year earlier" is still to come: its price is then simply copied
+ * forward. Imported Guesty stays include the cleaning fee in their total, so it comes off first when the fee is known.
  */
 export function lastYearRates(db, roomId, start, days, { cleaningFee = cleaningFeeOf(db, roomId) } = {}) {
   const from = addDays(start, -364), to = addDays(from, days);
@@ -311,7 +312,7 @@ export function recommend(db, roomId, { start, days = 365, today } = {}) {
     // nothing about a weekend that sold high for a reason nobody wrote down. Closer in, the usual rules take over.
     const ly = lastYear.get(d), held = !!ly && out >= s.lastYearDays && ly.rate > price;
     if (held) {
-      notes = [`Held at last year's rate: ${ly.kind === 'booked' ? `a guest paid $${Math.round(ly.rate)} a night` : `it was listed at $${Math.round(ly.rate)}`} for ${longDate(ly.on)}${s.lastYearDays ? `. Released ${s.lastYearDays} days before the night` : ''}`];
+      notes = [`Held at the rate of the same night a year earlier: ${ly.kind === 'booked' ? `a guest paid $${Math.round(ly.rate)} a night` : `it ${ly.on < today ? 'was' : 'is'} listed at $${Math.round(ly.rate)}`} for ${longDate(ly.on)}${s.lastYearDays ? `. Released ${s.lastYearDays} days before the night` : ''}`];
       price = limitPrice(ly.rate, s, notes);
     }
     const minStay = gap ? gap : minStayOn(d);

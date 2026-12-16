@@ -81,7 +81,7 @@ test('a night far ahead is never recommended below last year\'s rate; inside the
   const fri = night(rec, '2027-05-14');
   assert.equal(fri.price, 600);
   assert.deepEqual(fri.lastYear, { rate: 600, kind: 'booked', on: '2026-05-15', held: true });
-  assert.match(fri.notes[0], /Held at last year's rate: a guest paid \$600 a night for Fri, May 15, 2026\. Released 90 days before the night/);
+  assert.match(fri.notes[0], /Held at the rate of the same night a year earlier: a guest paid \$600 a night for Fri, May 15, 2026\. Released 90 days before the night/);
   assert.equal(night(rec, '2027-05-17').price, 200, 'the Monday after is an ordinary night');
   // 2025-11-06 + 364 = 2026-11-05, 24 days out: last year's $400 is shown but not enforced.
   const soon = night(rec, '2026-11-05');
@@ -208,7 +208,7 @@ test('rate guard: the night that would have gone at a default price is caught th
   const n = guardNotices(db, d(3)).find(x => x.ref.startsWith('raised:'));
   assert.equal(n.push, true);
   assert.match(n.title, /Rate guard raised 1 newly opened night/);
-  assert.match(n.message, /\$180 → \$650 \(Below last year's \$650\)/);
+  assert.match(n.message, /\$180 → \$650 \(\$650 paid a year earlier\)/);
   // The phone hears about it once.
   saveNotifySettings(db, { enabled: true }, Date.parse(TODAY + 'T00:00:00Z'));
   setSetting(db, 'beds24_refresh_token', 'x');
@@ -216,6 +216,24 @@ test('rate guard: the night that would have gone at a default price is caught th
   const sent = collect(db, now).filter(x => x.refs[0][0] === 'rateguard');
   assert.equal(sent.length, 1);
   assert.match(sent[0].title, /Rate guard raised/);
+});
+
+test('rate guard: a night that opens copies the price its year-earlier night holds now, even though that night is still to come', async () => {
+  const db = setup();
+  const cal = new FakeCal();
+  cal.set(d(0), d(540), { price1: 200, minStay: 2 });
+  await day(db, cal, TODAY);
+  // The owner has next autumn's big weekend at $475. A year after it, two nights come into view at the default.
+  cal.set(d(178), d(179), { price1: 475, minStay: 3 });
+  cal.set(d(541), d(543), { price1: 180, minStay: 1 });
+  await day(db, cal, d(1)); await day(db, cal, d(2)); await day(db, cal, d(3));
+  assert.deepEqual([541, 542, 543].map(i => cal.price(d(i))), [200, 475, 475]);
+  assert.equal(addDays(d(542), -364), d(178));
+  const st = guardStatus(db, 600, d(3));
+  assert.match(st.acted.raised[0].why, /\$475 listed a year earlier/);
+  // Seen on the Pricing page as the reason for that night's price.
+  const n = night(recommend(db, 600, { start: d(542), days: 1, today: d(3) }), d(542));
+  assert.match(n.notes[0], /it is listed at \$475 for /);
 });
 
 test('rate guard: review can be raised in one go or dismissed, and a dismissed night returns only if its price goes up', async () => {
@@ -227,7 +245,7 @@ test('rate guard: review can be raised in one go or dismissed, and a dismissed n
   const dates = () => guardStatus(db, 600, TODAY).review.map(x => x.date);
   assert.deepEqual(dates(), ['2027-05-14', '2027-05-15', '2027-05-16', '2027-08-20', '2027-08-21']);
   const dash = guardNotices(db, TODAY).find(n => n.dashboard);
-  assert.equal(dash.title, '5 nights priced below last year\'s rate');
+  assert.equal(dash.title, '5 nights priced below the same night a year earlier');
   assert.match(dash.message, /May 14, 2027 to May 16, 2027: \$200 → \$600/);
   // The phone is told once about what is new on the list, not every day it stays there.
   const push = guardNotices(db, TODAY).filter(n => n.push);

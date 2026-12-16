@@ -33,6 +33,23 @@ Service → **Settings → Networking → Generate Domain**. If it asks for a po
 You'll get something like `https://strdashboard-production.up.railway.app`. That's the app's address.
 (You can attach your own domain later on the same screen.)
 
+## 4a. Three settings to enter by hand
+
+The repository carries these settings in a file (`railway.json`), but **Railway stops reading that file on
+January 1, 2027**, and never reads it for services created after it was deprecated. Enter them in the dashboard
+once and it no longer matters:
+
+1. Service → **Settings → Deploy → Healthcheck Path**: `/healthz` (timeout 60 seconds). Railway uses it to check that a
+   new version has actually started before it replaces the running one.
+2. Service → **Settings → Deploy → Restart Policy**: **On Failure**, with **10** retries.
+3. Service → **Variables → New Variable**: `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` = `10`. By default Railway gives
+   the old version no time at all to finish when you redeploy; with this, a door code being programmed or a guest
+   message being sent at that moment is finished and recorded first.
+
+**Settings → Build → Builder** should already say **Dockerfile** (Railway picks up the `Dockerfile` by itself).
+If Settings shows a **Config File** path, you can leave it: the settings above take over when the file stops
+being read.
+
 ## 5. Deploy from `main`
 
 Service → **Settings → Source → Branch** → choose **`main`**. Railway redeploys automatically on every

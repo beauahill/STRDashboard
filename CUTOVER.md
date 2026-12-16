@@ -31,6 +31,27 @@ Nothing here touches your live listings yet.
       prices**. Match what's live on Airbnb today. Quickest: on the dashboard's **Pricing** page, click
       "Suggest from my history", review the rules, then **Apply → Next 12 months**. (Or set ranges by hand on
       the **Rates** page.) Then check a few nights in Beds24.
+- [ ] **Rate guard: dates that open later.** Booking calendars roll forward a day at a time, and a night
+      nobody has priced sells at whatever default is lying around (this is how a graduation weekend goes at an
+      ordinary rate). Once a base price is set, the dashboard's **rate guard** (Pricing page) looks 18 months
+      ahead every day and prices each night as it comes into view, never below the same night a year earlier
+      (what a guest paid for it, or the price your calendar holds for it, whichever is higher). Nights
+      already on sale are yours: it lists the ones below their year-earlier rate, or below an event's rate,
+      and changes nothing until you press **Raise**. Do that review now, and again after the Guesty history
+      is imported.
+- [ ] **Check the event dates** (Pricing → Events). UW Commencement, move-in and Frontier Days are worked out
+      by rule and marked "estimated": confirm each against the real calendar and set the percentages to what
+      those weekends are worth to you. They repeat every year with your numbers. Football weekends don't
+      repeat by rule: run the **event scout** when the schedule comes out.
+- [ ] **Beds24's own fallbacks**, in case a night ever does reach a channel without a price:
+      - Settings → Channel Manager → Airbnb → Specific Content → **Dates with no price**: keep the default
+        **Close the Room** (not "Base Price").
+      - Settings → Channel Manager → Property Content → Room Content → **Rack Rate**: set it deliberately
+        high (your best weekend rate). Beds24 falls back to it for up to a year when nothing else is set.
+      - Leave **Max Days in Advance** at 365 or less on every channel. The guard prices 18 months ahead, so
+        each night has its price about six months before guests can book it. If you ever sell further out
+        (Channel Manager → "Export data" = 2 years), raise the guard's "days ahead" on the Pricing page to
+        match.
 - [ ] **AirDNA**: its pricing connects through Guesty (or straight to Airbnb), not Beds24, so it stops setting
       your prices when Guesty goes. Don't reconnect it straight to Airbnb: it would fight Beds24 over Airbnb
       prices and leave VRBO and Booking.com out. The dashboard's **Pricing** page takes over (run the **event
