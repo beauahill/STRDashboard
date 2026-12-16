@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { openDb } from '../server/db.js';
+import { openDb, getSetting, setSetting } from '../server/db.js';
 import { upsertProperties, upsertBookings } from '../server/sync.js';
 import {
   zonedTimeToUtc, codeCandidates, saveDoorSettings, doorSettings, refreshLocks, assignLock, reconcileDoorCodes,
@@ -27,7 +27,10 @@ class FakeSeam {
     this.createThenThrow = null;   // Seam creates the code but the answer never arrives (timeout, process killed)
   }
   async devices() { return this.devs; }
-  async accessCodes(id) { return [...this.managed.values()].filter(c => c.device_id === id); }
+  async accessCodes(id) {
+    if (this.failList && (this.failList.only || id) === id) throw new Error(this.failList.message);   // every lock, or just `only`
+    return [...this.managed.values()].filter(c => c.device_id === id);
+  }
   async unmanagedCodes(id) { return this.unmanaged.filter(c => c.device_id === id); }
   async createCode(p) {
     this.calls.push(['create', p]);
@@ -506,4 +509,145 @@ test('back-to-back stays on turnover day: the departing code ends at checkout, t
   const next = await reconcileDoorCodes(db, seam, beds24, at('12:00') + 86400e3);
   assert.equal(next.removed, 2);
   assert.deepEqual([...seam.managed.values()].map(c => c.code), ['2580', '2580']);
+});
+
+// ---------- Fixed-date tests: every moment is given, nothing comes from the real clock ----------
+const at = (date, time) => Date.parse(zonedTimeToUtc(date, time, TZ));
+async function setupAt(t0) {
+  const db = openDb(':memory:');
+  upsertProperties(db, [{ id: 500, name: 'Laramie Retreat', roomTypes: [{ id: 600, name: 'Whole house', qty: 1 }] }]);
+  const seam = new FakeSeam();
+  seam.unmanaged = [];
+  await refreshLocks(db, seam, t0);
+  assignLock(db, 'front', 600); assignLock(db, 'back', 600);
+  saveDoorSettings(db, { auto: true });
+  const beds24 = { connected: true, posts: [], async post(path, body) { this.posts.push([path, body]); return [{ success: true }]; } };
+  const seen = (id, t) => db.prepare('UPDATE bookings SET first_seen = ?, modified_at = ? WHERE id = ?').run(new Date(t).toISOString(), new Date(t).toISOString(), id);
+  return { db, seam, beds24, seen };
+}
+
+test('door-code runs that keep failing are an alert of their own, once per spell, and clear when they work again', async () => {
+  const { db, seam, beds24, seen } = await setupAt(at('2026-11-10', '07:55'));
+  await reconcileDoorCodes(db, seam, beds24, at('2026-11-10', '08:00'));   // the last run that worked
+  seam.failList = { message: 'Seam rejected the API key. Check it in Settings.' };
+  book(db, { id: 1, arrival: '2026-11-11', departure: '2026-11-13', phone: '+1 307 555 0198' });   // booked at 9 for tomorrow
+  seen(1, at('2026-11-10', '09:05'));
+  const run = t => reconcileDoorCodes(db, seam, beds24, t).then(() => null, e => e.message);
+  assert.match(await run(at('2026-11-10', '09:10')), /rejected the API key/);
+  assert.equal(getSetting(db, 'door_last_run'), new Date(at('2026-11-10', '08:00')).toISOString());
+  assert.deepEqual(doorAlerts(db, { now: at('2026-11-10', '08:25'), upSince: 0 }), [], 'under half an hour since it last worked: not yet');
+  await run(at('2026-11-10', '09:20'));
+  const alerts = doorAlerts(db, { now: at('2026-11-10', '09:20'), upSince: 0 });
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].id, 1);
+  assert.equal(alerts[0].run, new Date(at('2026-11-10', '08:00')).toISOString());
+  assert.equal(alerts[0].problem, 'Door codes aren\'t being kept up to date (last worked Nov 10, 8:00 AM): Seam rejected the API key. Check it in Settings.');
+  assert.deepEqual(doorAlerts(db, { now: at('2026-11-10', '09:20'), upSince: at('2026-11-10', '09:00') }), [], 'the app only just started: give the first run its time');
+  // The guest is ten days out: beyond the dashboard's three days, but inside the 14-day code window.
+  db.prepare("UPDATE bookings SET arrival = '2026-11-20', departure = '2026-11-22' WHERE id = 1").run();
+  assert.equal(doorAlerts(db, { now: at('2026-11-10', '09:20'), upSince: 0 }).length, 1);
+  db.prepare("UPDATE bookings SET arrival = '2026-11-11', departure = '2026-11-13' WHERE id = 1").run();
+  // Working again: the code is made and the alert goes.
+  seam.failList = null;
+  assert.equal(await run(at('2026-11-10', '09:30')), null);
+  assert.deepEqual(doorAlerts(db, { now: at('2026-11-10', '09:31'), upSince: 0 }), []);
+  assert.equal(getSetting(db, 'door_run_error'), null);
+  assert.equal(doorCodesFor(db, [1])[1].code, '0198');
+  // Codes switched off: nothing to keep up to date, so no alert, and none the moment they are switched back on.
+  saveDoorSettings(db, { auto: false });
+  await run(at('2026-11-10', '14:00'));
+  saveDoorSettings(db, { auto: true });
+  assert.deepEqual(doorAlerts(db, { now: at('2026-11-10', '14:05'), upSince: 0 }), []);
+});
+
+test('one lock that cannot be read does not stop the other getting codes, and is reported', async () => {
+  const { db, seam, beds24, seen } = await setupAt(at('2026-11-10', '07:55'));
+  book(db, { id: 1, arrival: '2026-11-11', departure: '2026-11-13', phone: '+1 307 555 0198' });
+  seen(1, at('2026-11-10', '07:50'));
+  seam.failList = { only: 'back', message: 'Seam: device not found' };
+  const r = await reconcileDoorCodes(db, seam, beds24, at('2026-11-10', '08:00'));
+  assert.equal(r.created, 1);
+  assert.deepEqual(seam.calls.filter(c => c[0] === 'create').map(c => c[1].device_id), ['front']);
+  assert.deepEqual(r.problems, [{ lock: 'Back Door', message: 'Couldn\'t read this lock\'s codes: Seam: device not found' }]);
+  assert.match(getSetting(db, 'door_run_error'), /Couldn't read the codes on Back Door: Seam: device not found/);
+  // The stay reads as not OK: the back door never got the code.
+  const c = doorCodesFor(db, [1], at('2026-11-10', '08:01'))[1];
+  assert.equal(c.ok, false);
+  assert.deepEqual(c.perLock.map(l => [l.lock, l.state]), [['Front Door', 'scheduled'], ['Back Door', 'missing']]);
+  assert.deepEqual(doorAlerts(db, { now: at('2026-11-10', '08:01'), upSince: at('2026-11-10', '07:55') }).map(a => [a.id, a.problem]), [[1, 'Not on lock yet']]);
+  // Still unreadable half an hour on: said as a problem with the runs too.
+  await reconcileDoorCodes(db, seam, beds24, at('2026-11-10', '08:40'));
+  assert.ok(doorAlerts(db, { now: at('2026-11-10', '08:40'), upSince: 0 }).some(a => a.run === 'never' && /Couldn't read the codes on Back Door/.test(a.problem)));
+  // A cancelled stay's code stays on record for the lock that can't be reached, and comes off once it can.
+  seam.failList = null;
+  await reconcileDoorCodes(db, seam, beds24, at('2026-11-10', '08:50'));
+  assert.equal(doorCodesFor(db, [1], at('2026-11-10', '08:51'))[1].ok, true);
+  book(db, { id: 1, status: 'cancelled', arrival: '2026-11-11', departure: '2026-11-13' });
+  seam.failList = { only: 'back', message: 'Seam: device not found' };
+  await reconcileDoorCodes(db, seam, beds24, at('2026-11-10', '09:00'));
+  assert.deepEqual(devRows(db, 1).map(d => d.device_id), ['back'], 'off the front door; the back door\'s is remembered');
+  seam.failList = null;
+  await reconcileDoorCodes(db, seam, beds24, at('2026-11-10', '09:10'));
+  assert.equal(seam.managed.size, 0);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM door_codes').get().n, 0);
+});
+
+test('a guest told their code two days out (a message, or the guidebook) is not moved to another one', async () => {
+  // The check-in message with the code went out two days before arrival; then the cleaner sets the same code in the Yale app.
+  const clash = async prepare => {
+    const t = await setupAt(at('2026-11-10', '09:45'));
+    book(t.db, { id: 1, arrival: '2026-11-12', departure: '2026-11-15', phone: '+1 307 555 0198' });
+    t.beds24.connected = false;   // the code isn't on the Beds24 booking: only what the guest was sent counts here
+    await reconcileDoorCodes(t.db, t.seam, t.beds24, at('2026-11-10', '09:50'));
+    assert.equal(doorCodesFor(t.db, [1])[1].code, '0198');
+    prepare(t.db);
+    t.seam.unmanaged.push({ access_code_id: 'u1', device_id: 'front', name: 'Cleaner', code: '0198', is_managed: false, status: 'set' });
+    const r = await reconcileDoorCodes(t.db, t.seam, t.beds24, at('2026-11-10', '12:00'));
+    return { code: doorCodesFor(t.db, [1])[1].code, r, alerts: doorAlerts(t.db, { now: at('2026-11-10', '12:01'), upSince: 0 }) };
+  };
+  const untold = await clash(() => {});
+  assert.equal(untold.code, '50198', 'nobody has the code yet: the guest simply gets the next one');
+  {
+    const viaAutomation = await clash(db => db.exec(`INSERT INTO automations(id,name,anchor,body) VALUES(99,'Check-in instructions','arrival','x');
+      INSERT INTO automation_sends(automation_id,booking_id,key,status,body) VALUES(99,1,'2026-11-12','sent','Hi Pat! Door code: 0198 (works on both doors)')`));
+    assert.equal(viaAutomation.code, '0198');
+    assert.match(viaAutomation.r.problems[0].message, /Code 0198 clashes with "Cleaner"; the guest already has it, so change the other code/);
+    assert.deepEqual(viaAutomation.alerts.map(a => a.id), [1], 'and the owner hears about it');
+    const viaHost = await clash(db => db.exec("INSERT INTO messages(id,booking_id,source,body,time) VALUES(1,1,'host','Your code is 0198.','2026-11-10T17:00:00Z')"));
+    assert.equal(viaHost.code, '0198');
+    const viaHand = await clash(db => db.exec(`INSERT INTO automations(id,name,anchor,body) VALUES(99,'Check-in instructions','arrival','x');
+      INSERT INTO automation_sends(automation_id,booking_id,key,status,body) VALUES(99,1,'2026-11-12','sent_manual','Door code: 0198')`));
+    assert.equal(viaHand.code, '0198', 'a message the owner sent by hand counts');
+    const viaGuide = await clash(db => setSetting(db, 'guide_500', JSON.stringify({ codeDaysBefore: 3 })));
+    assert.equal(viaGuide.code, '0198', 'the guidebook has been showing it since yesterday');
+  }
+  // Not told: the guest quoting digits, a message with a longer number, one still waiting to be sent by hand, or a guidebook that opens tomorrow.
+  for (const prepare of [
+    db => db.exec("INSERT INTO messages(id,booking_id,source,body,time) VALUES(1,1,'guest','Is the code 0198?','2026-11-10T17:00:00Z')"),
+    db => db.exec("INSERT INTO messages(id,booking_id,source,body,time) VALUES(1,1,'host','Call me on 307 555 01980','2026-11-10T17:00:00Z')"),
+    db => db.exec(`INSERT INTO automations(id,name,anchor,body) VALUES(99,'x','arrival','x'); INSERT INTO automation_sends(automation_id,booking_id,key,status,body) VALUES(99,1,'2026-11-12','manual','Door code: 0198')`),
+    db => setSetting(db, 'guide_500', JSON.stringify({ codeDaysBefore: 1 })),
+  ]) assert.equal((await clash(prepare)).code, '50198');
+});
+
+test('lock status is refreshed by the code runs about once an hour', async () => {
+  const { db, seam, beds24 } = await setupAt(at('2026-11-10', '08:00'));
+  const lock = id => db.prepare('SELECT battery, online, missing FROM locks WHERE device_id = ?').get(id);
+  seam.devs[1].properties.battery_level = 0.2;
+  await reconcileDoorCodes(db, seam, beds24, at('2026-11-10', '08:30'));
+  assert.equal(lock('back').battery, 0.55, 'not on every run');
+  await reconcileDoorCodes(db, seam, beds24, at('2026-11-10', '09:05'));
+  assert.equal(lock('back').battery, 0.2);
+  // Seam stops listing the back door: it is flagged, left alone, and the stay on it is reported.
+  seam.devs.splice(1, 1);
+  book(db, { id: 1, arrival: '2026-11-11', departure: '2026-11-13', phone: '+1 307 555 0198' });
+  db.prepare('UPDATE bookings SET first_seen = ?, modified_at = ? WHERE id = 1').run(new Date(at('2026-11-10', '09:00')).toISOString(), new Date(at('2026-11-10', '09:00')).toISOString());
+  await reconcileDoorCodes(db, seam, beds24, at('2026-11-10', '10:10'));
+  assert.equal(lock('back').missing, 1);
+  assert.deepEqual(seam.calls.filter(c => c[0] === 'create').map(c => c[1].device_id), ['front']);
+  assert.deepEqual(doorAlerts(db, { now: at('2026-11-10', '10:11'), upSince: 0 }).map(a => a.problem), ['Not on lock yet']);
+  // Seam having a bad moment (no devices at all) changes nothing.
+  seam.devs = [];
+  await reconcileDoorCodes(db, seam, beds24, at('2026-11-10', '11:15'));
+  assert.equal(lock('front').missing, 0);
 });

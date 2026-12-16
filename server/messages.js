@@ -1,10 +1,14 @@
-// Guest messaging through Beds24, which relays to Airbnb, Booking.com and VRBO message threads.
+// Guest messaging through Beds24, which relays to Airbnb, Booking.com, VRBO and Expedia message threads. Beds24 has
+// no way to reach a guest who booked directly (or on any other channel): those are for the owner to email or text.
 import { getSetting, setSetting } from './db.js';
 import { doorCodesFor, doorSettings, localToday } from './doors.js';
 import { guideUrl } from './guide.js';
 
 const userError = msg => Object.assign(new Error(msg), { status: 400 });
 export const MAX_MESSAGE = 5000;
+const MESSAGING = ['airbnb', 'booking.com', 'vrbo', 'expedia'];
+/** Whether Beds24 can deliver a message to this booking's guest: only on a channel it has a messaging integration with. */
+export const canMessage = b => !!b && b.id > 0 && b.source === 'beds24' && MESSAGING.includes(String(b.channel || '').toLowerCase());
 
 /**
  * Pull messages from Beds24 into the local copy. The first run looks back a year; later runs back to the last
@@ -35,7 +39,7 @@ export const unreadCount = db => db.prepare("SELECT COUNT(*) n FROM messages WHE
 /** One row per booking with messages, newest activity first. */
 export function conversations(db, { filter = 'all', q = '', now = Date.now() } = {}) {
   const rows = db.prepare(`
-    SELECT m.booking_id, b.guest_name, b.channel, b.status, b.arrival, b.departure, p.name property_name,
+    SELECT m.booking_id, b.guest_name, b.channel, b.source, b.status, b.arrival, b.departure, p.name property_name,
       MAX(m.time) last_time,
       SUM(CASE WHEN m.source = 'guest' AND m.read = 0 THEN 1 ELSE 0 END) unread,
       (SELECT body FROM messages x WHERE x.booking_id = m.booking_id ORDER BY x.time DESC, x.id DESC LIMIT 1) last_body,
@@ -48,7 +52,8 @@ export function conversations(db, { filter = 'all', q = '', now = Date.now() } =
     (filter !== 'unread' || r.unread > 0) &&
     (filter !== 'upcoming' || (r.departure && r.departure >= today)) &&
     (filter !== 'inquiries' || r.status === 'inquiry') &&
-    (!needle || (r.guest_name || '').toLowerCase().includes(needle) || (r.last_body || '').toLowerCase().includes(needle) || String(r.booking_id) === needle));
+    (!needle || (r.guest_name || '').toLowerCase().includes(needle) || (r.last_body || '').toLowerCase().includes(needle) || String(r.booking_id) === needle))
+    .map(({ source, ...r }) => ({ ...r, canMessage: canMessage({ id: r.booking_id, source, channel: r.channel }) }));
 }
 
 /** A booking's thread plus what the reply box needs: stay details and template fill-ins. */
@@ -59,7 +64,8 @@ export function thread(db, bookingId) {
   if (!booking && !messages.length) throw Object.assign(new Error('Conversation not found.'), { status: 404 });
   const door = doorCodesFor(db, [bookingId])[bookingId] || null;
   const vars = templateVars(db, booking, door);
-  return { bookingId, booking: booking && { ...booking, phone: undefined, email: undefined }, messages, door, vars, canReply: !!booking && booking.id > 0 && booking.source === 'beds24' };
+  return { bookingId, booking: booking && { ...booking, phone: undefined, email: undefined }, messages, door, vars,
+    canReply: !!booking && booking.id > 0 && booking.source === 'beds24', canMessage: canMessage(booking) };
 }
 
 const fmtLong = d => d ? new Date(d + 'T00:00:00Z').toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', timeZone: 'UTC' }) : '';
@@ -103,17 +109,28 @@ export function savePropertyVars(db, propertyId, vars) {
   return clean;
 }
 
-/** Send a reply through Beds24, then re-read the thread so the stored copy has Beds24's id and time. */
+/**
+ * Send a reply through Beds24, then re-read the thread so the stored copy has Beds24's id and time. An error marked
+ * `refused` (or with a 4xx status) means the message definitely didn't go out; any other error leaves that unknown.
+ */
 export async function sendMessage(db, client, bookingId, text) {
   const body = (text || '').trim();
   if (!body) throw userError('Write a message first.');
   if (body.length > MAX_MESSAGE) throw userError(`Messages can be at most ${MAX_MESSAGE} characters.`);
-  const b = db.prepare('SELECT id, source FROM bookings WHERE id = ?').get(bookingId);
+  const b = db.prepare('SELECT id, source, channel FROM bookings WHERE id = ?').get(bookingId);
   if (!b || b.id <= 0 || b.source !== 'beds24') throw userError('Replies can only be sent on Beds24 bookings.');
-  const res = await client.post('/bookings/messages', [{ bookingId, message: body }]);
+  if (!canMessage(b)) throw userError(`Beds24 can't deliver messages for ${b.channel === 'Direct' ? 'direct' : `${b.channel || 'these'}`} bookings. Email or text the guest instead.`);
+  let res;
+  try { res = await client.post('/bookings/messages', [{ bookingId, message: body }]); }
+  catch (e) {
+    // Beds24 answering "no" (a bad request, no permission, its rate limit) is a refusal. No answer, a dropped
+    // connection or a server error is not: the message may have been relayed all the same.
+    if (/rate limit|failed \(4\d\d\)/i.test(e?.message || '')) e.refused = true;
+    throw e;
+  }
   const errors = (Array.isArray(res) ? res : [res]).flatMap(r => (r?.errors || []).map(e => e.message || e.field));
   if (errors.length || (Array.isArray(res) && res.some(r => r?.success === false))) {
-    throw new Error('Beds24 didn\'t send the message: ' + (errors.join('; ') || 'unknown error'));
+    throw Object.assign(new Error('Beds24 didn\'t send the message: ' + (errors.join('; ') || 'unknown error')), { refused: true });
   }
   // The message has gone out; failing to re-read the thread afterwards mustn't look like a failed send (an
   // automation would send it again on its next run, and the owner would press Send again).
@@ -130,6 +147,20 @@ export async function refreshThread(db, client, bookingId) {
     if (m.id) put.run(m.id, m.bookingId || bookingId, m.source || 'guest', m.message || '', m.time || new Date().toISOString(),
       m.read ? 1 : 0, m.attachmentName || null, m.attachmentMimeType || null);
   }
+}
+
+// Letters and digits only: Beds24 and the channels may re-wrap lines or escape punctuation in what they store.
+const flat = s => String(s || '').replace(/<br\s*\/?>/gi, '').replace(/&(#\d+|#x[\da-f]+|[a-z]+);/gi, '').replace(/[^\p{L}\p{N}]+/gu, '').toLowerCase();
+
+/**
+ * Whether this text is on the booking's Beds24 thread as a message from the host, among messages newer than id
+ * `afterId`. Reads the thread from Beds24 first, and throws if that fails: no answer is not "it isn't there".
+ */
+export async function messageOnThread(db, client, bookingId, text, afterId = 0) {
+  await refreshThread(db, client, bookingId);
+  const want = flat(text) || String(text || '').trim();
+  return db.prepare("SELECT body FROM messages WHERE booking_id = ? AND id > ? AND source NOT IN ('guest','internalNote')").all(bookingId, afterId || 0)
+    .some(m => (flat(m.body) || String(m.body || '').trim()) === want);
 }
 
 /** Mark a booking's guest messages read, in Beds24 and locally. */
@@ -181,10 +212,21 @@ export function saveReply(db, { id, title, body }) {
 
 export const deleteReply = (db, id) => db.prepare('DELETE FROM saved_replies WHERE id = ?').run(id);
 
+// A fill-in is {name}; {{name}} and { name } (habits from other tools) mean the same.
+const VAR = /\{\{\s*(\w+)\s*\}\}|\{\s*(\w+)\s*\}/g;
+const filled = (vars, k) => Object.hasOwn(vars, k) && vars[k] != null && vars[k] !== '';
 /**
  * Replace {variables}; unknown ones are left visible so they get noticed before sending. Braces inside a value (a
  * guest named "{door_code} Smith") are dropped, so the result never looks as if it still had a fill-in.
  */
-export const fillTemplate = (body, vars) => body.replace(/\{(\w+)\}/g, (m, k) => (k in vars && vars[k] !== '' ? String(vars[k]).replace(/[{}]/g, '') : m));
-/** The template's own fill-ins that have no value yet. */
-export const missingVars = (body, vars) => [...new Set([...body.matchAll(/\{(\w+)\}/g)].map(m => m[1]))].filter(k => !(k in vars && vars[k] !== ''));
+export const fillTemplate = (body, vars) => body.replace(VAR, (m, a, b) => (filled(vars, a || b) ? String(vars[a || b]).replace(/[{}]/g, '') : m));
+/**
+ * The template's own fill-ins that have no value yet. Anything else still in braces once the known ones are filled
+ * ({door-code}, {guest.first_name}, a lone brace) counts too: a guest must never be sent a raw placeholder.
+ */
+export function missingVars(body, vars) {
+  const out = new Set();
+  const rest = body.replace(VAR, (m, a, b) => { if (!filled(vars, a || b)) out.add(a || b); return ''; });
+  for (const m of rest.matchAll(/\{([^{}]*)\}|[{}]/g)) out.add((m[1] || '').trim() || 'unmatched brace');
+  return [...out];
+}

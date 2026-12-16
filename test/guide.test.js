@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb, setSetting } from '../server/db.js';
-import { guideSettings, saveGuide, guideToken, bookingForToken, regenerateLinks, guideUrl, guideFor, renderGuide, saveCheckin, checkinFor, checkinId, pruneCheckins, guideOverview } from '../server/guide.js';
+import vm from 'node:vm';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { guideSettings, saveGuide, guideToken, bookingForToken, regenerateLinks, guideUrl, guideFor, renderGuide, saveCheckin, checkinFor, checkinId, pruneCheckins, guideOverview, checkinAllowed } from '../server/guide.js';
 import { templateVars } from '../server/messages.js';
 
 const T = s => Date.parse(s);
@@ -66,11 +70,11 @@ test('direct guests sign and upload an ID before the code appears; others are ne
   assert.equal(d.needsCheckin, true);
   assert.equal(d.doorCode, null);
   assert.equal(d.address, null);
-  assert.throws(() => saveCheckin(db, 2, { name: 'D', agree: true, idDataUrl: PNG }), /full name/);
-  assert.throws(() => saveCheckin(db, 2, { name: 'Dee Direct', agree: false, idDataUrl: PNG }), /agree/);
-  assert.throws(() => saveCheckin(db, 2, { name: 'Dee Direct', agree: true, idDataUrl: 'data:text/plain;base64,AAAA' }), /photo of your ID/);
-  assert.throws(() => saveCheckin(db, 3, { name: 'Cal Cancel', agree: true, idDataUrl: PNG }), /can't be checked in/);
-  saveCheckin(db, 2, { name: 'Dee Direct', agree: true, idDataUrl: PNG }, { ip: '1.2.3.4', userAgent: 'test' });
+  assert.throws(() => saveCheckin(db, 2, { name: 'D', agree: true, idDataUrl: PNG }, {}, at), /full name/);
+  assert.throws(() => saveCheckin(db, 2, { name: 'Dee Direct', agree: false, idDataUrl: PNG }, {}, at), /agree/);
+  assert.throws(() => saveCheckin(db, 2, { name: 'Dee Direct', agree: true, idDataUrl: 'data:text/plain;base64,AAAA' }, {}, at), /photo of your ID/);
+  assert.throws(() => saveCheckin(db, 3, { name: 'Cal Cancel', agree: true, idDataUrl: PNG }, {}, at), /can't be checked in/);
+  saveCheckin(db, 2, { name: 'Dee Direct', agree: true, idDataUrl: PNG }, { ip: '1.2.3.4', userAgent: 'test' }, at);
   assert.equal(checkinFor(db, 2).name, 'Dee Direct');
   assert.equal(guideFor(db, 2, at).doorCode, '7788', 'code shows once checked in');
   assert.equal(checkinId(db, 2).id_mime, 'image/png');
@@ -112,7 +116,7 @@ test('an inquiry or pending request never sees the address or door code', () => 
   db.exec("INSERT INTO door_codes(booking_id, code) VALUES(5, '5555')");
   for (const id of [4, 5]) {
     const g = guideFor(db, id, T('2026-10-20T20:00:00Z'));   // check-in day
-    assert.deepEqual([g.phase, g.address, g.doorCode], ['before', null, null], `booking ${id}`);
+    assert.deepEqual([g.phase, g.address, g.doorCode], ['pending', null, null], `booking ${id}`);
   }
   assert.equal(guideFor(db, 1, T('2026-10-20T20:00:00Z')).address, '1234 Grand Ave, Laramie, WY', 'a confirmed stay does');
 });
@@ -148,4 +152,92 @@ test('a cancelled or long-finished stay sees a bare page, and the Wi-Fi password
   const gone = page(1, '2026-12-25T20:00:00Z');   // more than 60 days after checkout
   assert.match(gone, /This stay is over/);
   for (const secret of ['cowboys2026', 'Nest in the hall', '307-555-0100']) assert.ok(!gone.includes(secret), `the finished page has no ${secret}`);
+});
+
+test('an inquiry, a pending request or a booking removed in Beds24 sees a bare page, whatever the date', () => {
+  const db = setup();
+  saveGuide(db, 500, { phone: '307-555-0100', arrival: 'Key box is behind the gas meter.', sections: [{ title: 'Garage', body: 'Garage keypad is 4321.' }] });
+  const add = db.prepare(`INSERT INTO bookings(id,property_id,room_id,status,channel,arrival,departure,nights,guest_name,adults,source) VALUES(?,500,600,?,'Airbnb','2026-10-20','2026-10-22',2,'Ivy Inquirer',2,'beds24')`);
+  add.run(4, 'inquiry'); add.run(5, 'request'); add.run(6, 'deleted'); add.run(7, 'block');
+  // Before, during, on the would-be checkout day, the day after, and weeks later.
+  for (const id of [4, 5, 6, 7]) for (const when of ['2026-10-10T20:00:00Z', '2026-10-21T20:00:00Z', '2026-10-22T20:00:00Z', '2026-10-23T20:00:00Z', '2026-11-20T20:00:00Z']) {
+    const G = guideFor(db, id, T(when)), page = renderGuide(G, { token: 'x' });
+    assert.equal(G.phase, id === 6 ? 'cancelled' : 'pending');
+    assert.match(page, id === 6 ? /This booking was cancelled/ : /isn&#39;t confirmed yet|isn't confirmed yet/);
+    for (const secret of ['cowboys2026', 'Retreat-5G', 'gas meter', '4321', '1234 Grand', '307-555-0100', 'No parties']) assert.ok(!page.includes(secret), `booking ${id} at ${when} doesn't see ${secret}`);
+    assert.equal(G.guide.wifiPassword, '');
+  }
+});
+
+test('a direct guest who has not checked in online yet does not get the Wi-Fi password either', () => {
+  const db = setup();
+  saveGuide(db, 500, { requireDirect: true });
+  const at = T('2026-10-20T20:00:00Z');
+  assert.equal(guideFor(db, 2, at).guide.wifiPassword, '');
+  assert.ok(!renderGuide(guideFor(db, 2, at), { token: 'x' }).includes('cowboys2026'));
+  assert.equal(guideFor(db, 1, at).guide.wifiPassword, 'cowboys2026', 'an Airbnb guest is not asked, so sees it');
+  saveCheckin(db, 2, { name: 'Dee Direct', agree: true, idDataUrl: PNG }, {}, at);
+  assert.equal(checkinFor(db, 2).signed_at, '2026-10-20T20:00:00.000Z');
+  assert.equal(guideFor(db, 2, at).guide.wifiPassword, 'cowboys2026');
+});
+
+test('the check-in upload is limited per booking and per address', () => {
+  const t0 = T('2026-10-19T15:00:00Z');
+  for (let i = 0; i < 8; i++) assert.equal(checkinAllowed(901, `10.0.0.${i}`, t0 + i), true);
+  assert.equal(checkinAllowed(901, '10.0.0.99', t0 + 60e3), false, 'a ninth try on one booking within ten minutes');
+  assert.equal(checkinAllowed(902, '10.0.0.98', t0 + 60e3), true, 'another booking is not affected');
+  assert.equal(checkinAllowed(901, '10.0.0.97', t0 + 11 * 60e3), true, 'and it opens again later');
+  for (let i = 0; i < 20; i++) assert.equal(checkinAllowed(1000 + i, '10.9.9.9', t0), true);
+  assert.equal(checkinAllowed(2000, '10.9.9.9', t0 + 1), false, 'one address trying many links');
+});
+
+test('the ID photo upload works when the browser cannot shrink the photo, or says so plainly', async () => {
+  const db = setup();
+  saveGuide(db, 500, { requireDirect: true });
+  const page = renderGuide(guideFor(db, 2, T('2026-10-19T15:00:00Z')), { token: guideToken(db, 2) });
+  const script = page.match(/<script>([\s\S]*)<\/script>/)[1];
+  // Just enough of a browser to run the page's own script. `can` says what this "browser" manages to do with the photo.
+  const submit = async (file, can) => {
+    const posted = [], errBox = { textContent: '' }, button = { disabled: false, textContent: 'Check in' };
+    const form = { elements: { idphoto: { files: [file] }, fullname: { value: 'Dee Direct' }, agree: { checked: true } }, querySelector: () => button };
+    const canvas = () => ({ getContext: () => ({ drawImage() { if (!can.draw) throw new Error('tainted'); } }), toDataURL: () => (can.jpeg === false ? 'data:image/png;base64,AAAA' : 'data:image/jpeg;base64,SHRUNK') });
+    class Image { set src(v) { queueMicrotask(() => (can.img ? (this.naturalWidth = 4000, this.naturalHeight = 3000, this.onload()) : this.onerror())); } }
+    class FileReader { readAsDataURL(f) { queueMicrotask(() => { this.result = `data:${f.type};base64,ORIGINAL`; this.onload(); }); } }
+    const sandbox = { document: { querySelectorAll: () => [], getElementById: id => (id === 'ck' ? form : errBox), createElement: canvas }, localStorage: { getItem: () => null, setItem() {} },
+      navigator: {}, location: { pathname: '/guide/tok/', reload() { posted.push('reloaded'); } }, URL: { createObjectURL: () => 'blob:x' }, Image, FileReader, queueMicrotask,
+      fetch: async (url, o) => { posted.push([url, JSON.parse(o.body).idDataUrl]); return { ok: true, json: async () => ({}) }; } };
+    if (can.bitmap !== undefined) sandbox.createImageBitmap = async () => { if (!can.bitmap) throw new Error('InvalidStateError'); return { width: 4000, height: 3000 }; };
+    vm.runInNewContext(script, sandbox);
+    await form.onsubmit({ preventDefault() {} });
+    return { posted, error: errBox.textContent, button };
+  };
+  const jpeg = { type: 'image/jpeg', size: 2e6 }, heic = { type: 'image/heic', size: 2e6 };
+  assert.deepEqual((await submit(jpeg, { bitmap: true, draw: true })).posted, [['/guide/tok/checkin', 'data:image/jpeg;base64,SHRUNK'], 'reloaded'], 'the usual way');
+  assert.deepEqual((await submit(heic, { bitmap: false, img: true, draw: true })).posted[0][1], 'data:image/jpeg;base64,SHRUNK', 'createImageBitmap fails: decoded through an <img>');
+  assert.deepEqual((await submit(jpeg, { img: true, draw: true })).posted[0][1], 'data:image/jpeg;base64,SHRUNK', 'no createImageBitmap at all');
+  assert.deepEqual((await submit(jpeg, { bitmap: false, img: false })).posted[0][1], 'data:image/jpeg;base64,ORIGINAL', 'cannot be drawn, but it is a JPEG: sent as it is');
+  assert.deepEqual((await submit(jpeg, { bitmap: true, draw: true, jpeg: false })).posted[0][1], 'data:image/jpeg;base64,ORIGINAL', 'a canvas that gives no JPEG back');
+  const stuck = await submit(heic, { bitmap: false, img: false });
+  assert.deepEqual(stuck.posted, []);
+  assert.match(stuck.error, /couldn't be read on this device.*JPEG or PNG/);
+  assert.deepEqual([stuck.button.disabled, stuck.button.textContent], [false, 'Check in'], 'and the guest can try again');
+  assert.match((await submit({ type: 'image/png', size: 9e6 }, { bitmap: false, img: false })).error, /under 5 MB/);
+});
+
+test('a deleted ID photo is gone from the database file, not just unlinked', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'str-guide-'));
+  try {
+    const path = join(dir, 'str.db'), db = openDb(path);
+    db.exec("INSERT INTO properties(id,name,city) VALUES(500,'Laramie Retreat','Laramie'); INSERT INTO rooms(id,property_id,name) VALUES(600,500,'Whole house');");
+    db.prepare(`INSERT INTO bookings(id,property_id,room_id,status,channel,arrival,departure,nights,guest_name,adults,source) VALUES(2,500,600,'confirmed','Direct','2026-10-20','2026-10-22',2,'Dee Direct',2,'beds24')`).run();
+    const marker = Buffer.from('IDPHOTO-MARKER-'.repeat(4000));   // a 60 KB "photo"
+    saveCheckin(db, 2, { name: 'Dee Direct', agree: true, idDataUrl: 'data:image/jpeg;base64,' + marker.toString('base64') }, {}, T('2026-10-19T12:00:00Z'));
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    const copies = () => readFileSync(path).toString('latin1').split('IDPHOTO-MARKER-').length - 1;
+    assert.ok(copies() > 0, 'stored');
+    assert.equal(pruneCheckins(db, '2026-12-16'), 1);
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    assert.equal(copies(), 0);
+    db.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

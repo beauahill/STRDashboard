@@ -6,7 +6,7 @@ import { upsertProperties, upsertBookings, syncBeds24 } from '../server/sync.js'
 import { localToday } from '../server/doors.js';
 import {
   syncMessages, unreadCount, conversations, thread, sendMessage, markRead, attachment,
-  savedReplies, saveReply, deleteReply, fillTemplate,
+  savedReplies, saveReply, deleteReply, fillTemplate, missingVars, canMessage, messageOnThread,
 } from '../server/messages.js';
 
 const today = new Date().toISOString().slice(0, 10);
@@ -197,4 +197,71 @@ test('the inbox "current/upcoming" filter uses the local date, not UTC', async (
   assert.ok(conversations(db, { filter: 'upcoming', now }).some(c => c.booking_id === 11), 'checking out today (local) is still upcoming');
   db.prepare('UPDATE bookings SET departure = ? WHERE id = 11').run(day(-2));
   assert.ok(!conversations(db, { filter: 'upcoming', now }).some(c => c.booking_id === 11));
+});
+
+test('fill-ins written another way are filled or flagged, never sent raw', () => {
+  const vars = { guest_first_name: 'Pat', door_code: '0198', wifi_password: '' };
+  const check = (body, text, missing) => { assert.equal(fillTemplate(body, vars), text); assert.deepEqual(missingVars(body, vars), missing, body); };
+  check('Hi {{guest_first_name}}, code {{ door_code }}', 'Hi Pat, code 0198', []);
+  check('Hi { guest_first_name }', 'Hi Pat', []);
+  check('Hi {guest.first_name}, code {door-code}', 'Hi {guest.first_name}, code {door-code}', ['guest.first_name', 'door-code']);
+  check('Code {Door Code} / {DOOR_CODE}', 'Code {Door Code} / {DOOR_CODE}', ['DOOR_CODE', 'Door Code']);
+  check('Wi-Fi {wifi_password} and {{wifi_password}}', 'Wi-Fi {wifi_password} and {{wifi_password}}', ['wifi_password']);
+  check('Hi {{guest_first_name}, code {door_code}', 'Hi {Pat, code 0198', ['unmatched brace']);
+  check('Code {door_code}}', 'Code 0198}', ['unmatched brace']);
+  check('Empty {} here', 'Empty {} here', ['unmatched brace']);
+  check('Hi {constructor} {toString}', 'Hi {constructor} {toString}', ['constructor', 'toString']);   // not an object's built-ins
+  check('Plain text, 100% (no braces): fine', 'Plain text, 100% (no braces): fine', []);
+});
+
+test('only guests on a channel Beds24 can message get a composer and a send', async () => {
+  const { db, client } = setup();
+  upsertBookings(db, [
+    { id: 20, propertyId: 500, roomId: 600, status: 'confirmed', channel: 'bookingpage', arrival: day(3), departure: day(6), firstName: 'Dee' },
+    { id: 21, propertyId: 500, roomId: 600, status: 'confirmed', channel: 'booking.com', arrival: day(8), departure: day(9), firstName: 'Bo' },
+    { id: 22, propertyId: 500, roomId: 600, status: 'confirmed', channel: 'someota', arrival: day(8), departure: day(9), firstName: 'Ola' },
+  ]);
+  const b = id => db.prepare('SELECT * FROM bookings WHERE id = ?').get(id);
+  assert.deepEqual([10, 11, 20, 21, 22].map(id => canMessage(b(id))), [true, true, false, true, false], 'Airbnb, VRBO and Booking.com; not direct or other');
+  assert.equal(canMessage({ id: 5, source: 'beds24', channel: 'Expedia' }), true);
+  assert.equal(canMessage({ id: -5, source: 'guesty', channel: 'Airbnb' }), false);
+  assert.equal(canMessage({ id: 5, source: 'beds24', channel: null }), false);
+  assert.equal(canMessage(null), false);
+  client.msgs.push({ id: 9, bookingId: 20, source: 'guest', message: 'Hi, I booked on your site', time: at(2), read: false });
+  await syncMessages(db, client);
+  assert.deepEqual(conversations(db).map(c => [c.booking_id, c.canMessage]).sort((x, y) => x[0] - y[0]), [[10, true], [11, true], [12, true], [20, false]]);
+  assert.deepEqual([thread(db, 10).canMessage, thread(db, 20).canMessage, thread(db, 20).canReply], [true, false, true]);
+  await assert.rejects(sendMessage(db, client, 20, 'Hello'), e => e.status === 400 && e.message === 'Beds24 can\'t deliver messages for direct bookings. Email or text the guest instead.');
+  await assert.rejects(sendMessage(db, client, 22, 'Hello'), e => e.status === 400 && /can't deliver messages for Other bookings/.test(e.message));
+  assert.equal(client.calls.filter(c => c[0] === 'post').length, 0, 'Beds24 is never asked');
+});
+
+test('a failed send says whether Beds24 refused it or just never answered', async () => {
+  const { db, client } = setup();
+  client.reject = 'Guest has blocked messages';
+  await assert.rejects(sendMessage(db, client, 10, 'Hello?'), e => e.refused === true);
+  setSetting(db, 'beds24_refresh_token', 'r'); setSetting(db, 'beds24_token', 't'); setSetting(db, 'beds24_token_exp', Date.now() + 3600e3);
+  const answer = status => new Beds24Client(db, async () => ({ ok: status < 400, status, json: async () => ({}), headers: new Map() }));
+  for (const status of [400, 403, 422, 429]) await assert.rejects(sendMessage(db, answer(status), 10, 'Hello?'), e => !!e.refused || (e.status >= 400 && e.status < 500), `${status} is a refusal`);
+  for (const status of [500, 502, 503]) await assert.rejects(sendMessage(db, answer(status), 10, 'Hello?'), e => !e.refused && !e.status, `${status} leaves it unknown`);
+  const dropped = new Beds24Client(db, async () => { throw new TypeError('fetch failed'); });
+  await assert.rejects(sendMessage(db, dropped, 10, 'Hello?'), e => !e.refused && !e.status);
+  const silent = new Beds24Client(db, (url, opts) => new Promise((ok, no) => { const keep = setInterval(() => {}, 1000); opts.signal.addEventListener('abort', () => { clearInterval(keep); no(opts.signal.reason); }); }), { timeoutMs: 20 });
+  await assert.rejects(sendMessage(db, silent, 10, 'Hello?'), e => /didn't answer/.test(e.message) && !e.refused && !e.status);
+});
+
+test('looking for a message on the Beds24 thread', async () => {
+  const { db, client } = setup();
+  await syncMessages(db, client);
+  const text = 'Hi Jordan, your stay starts Friday!\n\nDoor code: 4242 (it\'s for both doors) & more';
+  assert.equal(await messageOnThread(db, client, 10, text), false);
+  assert.deepEqual(client.calls.at(-1), ['get', '/bookings/messages', { bookingId: [10] }], 'asks Beds24, not just the local copy');
+  client.msgs.push({ id: 50, bookingId: 10, source: 'guest', message: text, time: at(0), read: false });
+  assert.equal(await messageOnThread(db, client, 10, text), false, 'the guest quoting it is not the host having sent it');
+  client.msgs.push({ id: 51, bookingId: 10, source: 'host', message: 'Hi Jordan, your stay starts Friday!<br><br>Door code: 4242 (it&#39;s for both doors) &amp; more ', time: at(0), read: true });
+  assert.equal(await messageOnThread(db, client, 10, text), true, 'line breaks and escaped punctuation don\'t hide it');
+  assert.equal(await messageOnThread(db, client, 10, text, 51), false, 'only messages newer than the given one count');
+  assert.equal(await messageOnThread(db, client, 11, text), false, 'another booking\'s thread');
+  client.getAll = async () => { throw new Error('Beds24 down'); };
+  await assert.rejects(messageOnThread(db, client, 10, text), /Beds24 down/, 'no answer is not "not there"');
 });
