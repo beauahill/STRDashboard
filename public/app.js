@@ -1794,7 +1794,9 @@ async function siteView() {
       <span style="margin-left:auto"></span><a href="${esc(S.url)}" target="_blank" rel="noopener"><button type="button">Open ${s.enabled ? 'site' : 'preview'} ↗</button></a></div>
       <div>${s.enabled ? `✅ Live at <a href="${esc(S.url)}" target="_blank" rel="noopener">${esc(S.url)}</a>${s.domain ? ` and <a href="https://${esc(s.domain)}" target="_blank" rel="noopener">${esc(s.domain)}</a>` : ''}` : 'Off: only you can see the preview while signed in.'}</div>
       <div class="sub">${S.openNights} nights open for booking in the next 90 days. Availability and nightly prices come from Beds24 (set them on the Rates and Pricing pages). Guests pick dates here, then finish and pay on your Beds24 booking page.</div>
-      ${!s.listingCached ? '<div class="sub warn">Open the Listing page once to fill this page from your Beds24 listing text.</div>' : ''}</div>
+      ${s.preset ? `<div class="sub">The text and photos started from your built-in listing, <b>${esc(s.preset)}</b>. Edit anything below; blank the title or description to get the built-in wording back.</div>`
+        : !s.listingCached ? '<div class="sub warn">Open the Listing page once to fill this page from your Beds24 listing text.</div>' : ''}
+      ${S.builtIn ? `<div><button type="button" id="spreset">${s.preset ? 'Reload' : 'Load'} the built-in listing: ${esc(S.builtIn)}</button></div>` : ''}</div>
     <form id="sform">
       <div class="cols">
         <div class="card stack" style="max-width:none"><h3>Setup</h3>
@@ -1803,13 +1805,22 @@ async function siteView() {
           ${field('bookingUrl', 'Beds24 booking page link', { hint: 'In Beds24: Settings → Booking Engine. Connect Stripe under Settings → Payments → Payment Gateways so guests pay when they book; a security deposit can be held on their card with a payment rule that doesn\'t capture.' })}
           ${field('domain', 'Your own domain (optional)', { ph: 'book.example.com', hint: 'Add it as a custom domain on the Railway service and point its CNAME record at Railway; the site then opens at that domain.' })}
           <div class="toolbar" style="margin:0">${field('maxGuests', 'Max guests', { type: 'number', w: '6em' })}${field('cleaningFee', 'Cleaning fee for estimates ($)', { type: 'number', w: '8em' })}</div>
+          <div class="toolbar" style="margin:0">${field('bedrooms', 'Bedrooms', { type: 'number', w: '6em' })}${field('beds', 'Beds', { type: 'number', w: '6em' })}${field('bathrooms', 'Bathrooms', { type: 'number', w: '6em' })}</div>
           ${field('contactEmail', 'Contact email (optional)', { type: 'email' })}${field('contactPhone', 'Contact phone (optional)')}
         </div>
         <div class="card stack" style="max-width:none"><h3>Page text</h3>
           ${field('title', 'Title')}${field('perk', 'Why book direct', { ph: 'Book direct and save 10% compared with Airbnb.' })}
           ${field('intro', 'Description', { area: true, rows: 7 })}${field('highlights', 'Highlights (one per line)', { area: true, rows: 5 })}
-          ${s.listingCached ? '<div><button type="button" id="sfill">Refill from Beds24 listing text</button></div>' : ''}
+          ${s.listingCached && !s.preset ? '<div><button type="button" id="sfill">Refill from Beds24 listing text</button></div>' : ''}
         </div>
+      </div>
+      <div class="cols" style="margin-top:14px">
+        <div class="card stack" style="max-width:none"><h3>The home</h3>
+          ${field('space', 'The space', { area: true, rows: 10, hint: 'Leave a blank line between paragraphs. A short line on its own (like "Main floor") becomes a heading.' })}
+          ${field('sleeping', 'Where guests sleep (one room per line)', { area: true, rows: 4, hint: 'Like: Main bedroom: 1 queen bed' })}</div>
+        <div class="card stack" style="max-width:none"><h3>Amenities and things to know</h3>
+          ${field('amenities', 'Amenities (one group per line)', { area: true, rows: 8, hint: 'Like: Kitchen: Dishwasher, Coffee maker, Microwave' })}
+          ${field('goodToKnow', 'Good to know (one per line)', { area: true, rows: 6, hint: 'Honest notes that set expectations: stairs, quirks, what is not included.' })}</div>
       </div>
       <div class="cols" style="margin-top:14px">
         <div class="card stack" style="max-width:none"><h3>Rules and policies</h3>${field('houseRules', 'House rules', { area: true })}${field('neighbourhood', 'The neighbourhood', { area: true })}${field('cancellation', 'Cancellation policy', { area: true })}</div>
@@ -1821,7 +1832,7 @@ async function siteView() {
     <div class="card stack" style="max-width:none;margin-top:14px"><h3>Photos</h3>
       <div class="toolbar" style="margin:0"><label class="sub">Add photos <input type="file" id="sfiles" accept="image/*" multiple></label>
         ${S.connected ? '<button type="button" id="simport">Import from Beds24</button>' : ''}<span class="sub" id="sup"></span></div>
-      <div class="sub">The first photo is the big one. Photos are resized to 2000 px before upload.</div>
+      <div class="sub">The first photo is the big one and the next four sit beside it. Photos are resized to 2000 px before upload.</div>
       <div class="photos">${S.photos.map((p, i) => `<div class="ph" data-id="${p.id}"><img src="${base}/photo/${p.id}" alt="" loading="lazy">
         <input value="${esc(p.caption || '')}" placeholder="Caption" data-cap="${p.id}"><div class="toolbar" style="margin:4px 0 0">
         <button type="button" data-mv="-1" ${i ? '' : 'disabled'}>←</button><button type="button" data-mv="1" ${i < S.photos.length - 1 ? '' : 'disabled'}>→</button><button type="button" data-del>Delete</button></div></div>`).join('') || '<div class="empty">No photos yet.</div>'}</div>
@@ -1833,14 +1844,20 @@ async function siteView() {
   form.onsubmit = async e => {
     e.preventDefault();
     const body = { propertyId: s.propertyId, enabled: form.enabled.checked };
-    for (const k of ['slug', 'bookingUrl', 'domain', 'maxGuests', 'cleaningFee', 'contactEmail', 'contactPhone', 'title', 'perk', 'intro', 'highlights', 'houseRules', 'neighbourhood', 'cancellation', 'agreement']) body[k] = form.elements[k].value;
+    for (const k of ['slug', 'bookingUrl', 'domain', 'maxGuests', 'cleaningFee', 'bedrooms', 'beds', 'bathrooms', 'contactEmail', 'contactPhone', 'title', 'perk', 'intro', 'highlights', 'space', 'sleeping', 'amenities', 'goodToKnow', 'houseRules', 'neighbourhood', 'cancellation', 'agreement']) body[k] = form.elements[k].value;
     try { await api('/site', { method: 'POST', body }); await siteView(); banner(body.enabled ? 'Saved. The site is live.' : 'Saved.', 'ok'); }
     catch (err) { if (err.message !== 'login') banner(err.message, true); }
   };
   if ($('#sfill')) $('#sfill').onclick = async () => {
     if (!confirm('Replace the title, description, house rules, neighbourhood and cancellation text with your Beds24 listing text?')) return;
-    try { await api('/site', { method: 'POST', body: { propertyId: s.propertyId, title: '', intro: '', houseRules: '', neighbourhood: '', cancellation: '' } }); await siteView(); banner('Refilled from your listing.', 'ok'); }
+    try { await api('/site', { method: 'POST', body: { propertyId: s.propertyId, reset: ['title', 'intro', 'houseRules', 'neighbourhood', 'cancellation'] } }); await siteView(); banner('Refilled from your listing.', 'ok'); }
     catch (err) { if (err.message !== 'login') banner(err.message, true); }
+  };
+  if ($('#spreset')) $('#spreset').onclick = async () => {
+    if (!confirm(`Use the built-in listing for this page? Its wording replaces the title, description, highlights, the home, amenities, house rules and neighbourhood text here, and any of its photos that are missing are added. Your booking link, domain, fees, contact details and rental agreement stay as they are.`)) return;
+    $('#spreset').disabled = true;
+    try { const r = await api('/site/preset', { method: 'POST', body: { propertyId: s.propertyId } }); await siteView(); banner(`Loaded the built-in listing${r.photos ? ` and added ${r.photos} photos` : ''}.`, 'ok'); }
+    catch (err) { if (err.message !== 'login') banner(err.message, true); if ($('#spreset')) $('#spreset').disabled = false; }
   };
   const photosNow = () => [...view.querySelectorAll('.ph')].map(el => +el.dataset.id);
   const update = async body => { try { await api('/site/photos/update', { method: 'POST', body: { propertyId: s.propertyId, ...body } }); await siteView(); } catch (err) { if (err.message !== 'login') banner(err.message, true); } };

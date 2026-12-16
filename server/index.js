@@ -16,7 +16,7 @@ import { FIELDS as LISTING_FIELDS, fetchListing, diffListing, saveListing, listi
 import { analytics } from './analytics.js';
 import { CATEGORIES, CHANNELS, moneySettings, saveMoneySettings, saveExpense, deleteExpense, receiptOf, listExpenses, pnl, payouts, markPayout, taxReport } from './money.js';
 import { guideSettings, saveGuide, guideFor, renderGuide, bookingForToken, saveCheckin, checkinId, pruneCheckins, regenerateLinks, guideOverview } from './guide.js';
-import { siteSettings, saveSite, siteFor, listPhotos, addPhoto, updatePhotos, importBeds24Photos, photo, availability, renderSite, renderTerms } from './site.js';
+import { siteSettings, saveSite, siteFor, listPhotos, addPhoto, updatePhotos, importBeds24Photos, photo, availability, renderSite, renderTerms, applyPreset, PRESET_NAME } from './site.js';
 import {
   ROLES as HA_ROLES, haConfigured, haClient, connectHA, disconnectHA, discover, saveEntities, saveHASettings, pollHA, runClimate, homeStatus, homeBrief,
   stayList, stayRecord,
@@ -124,6 +124,7 @@ async function runSync() {
   try {
     const r = await syncBeds24(db, beds24);
     dedupeImported(db);
+    try { if (getSetting(db, 'demo') !== '1') applyPreset(db); } catch (e) { console.error('built-in listing failed:', e.message); }
     try { recordSignals(db); } catch (e) { console.error('demand signals failed:', e.message); }
     if (beds24.scopes === null) await beds24.refreshScopes().catch(() => {});
     // Prices are a separate permission in Beds24; a read-only or bookings-only code shouldn't fail the whole sync.
@@ -481,10 +482,18 @@ async function api(req, res, url) {
       const pid = props.some(p => p.id === Number(q.property)) ? Number(q.property) : props[0]?.id;
       if (!pid) return send(res, 200, { properties: props });
       const s = siteSettings(db, pid), origin = appOrigin(db) || rememberOrigin(req) || '';
-      return send(res, 200, { properties: props, site: s, photos: listPhotos(db, pid), url: `${origin}/stay/${s.slug}`, connected: beds24.connected,
+      return send(res, 200, { properties: props, site: s, photos: listPhotos(db, pid), url: `${origin}/stay/${s.slug}`, connected: beds24.connected, builtIn: PRESET_NAME,
         openNights: availability(db, pid, { days: 90 }).filter(n => n.open).length });
     }
-    case 'POST /api/site': { const b = await readJson(req); return send(res, 200, { site: saveSite(db, Number(b.propertyId), b) }); }
+    case 'POST /api/site': {
+      const b = await readJson(req);
+      // The site's own domain must be a different one from the dashboard's, or the dashboard's front page would turn into the booking site.
+      const own = [req.headers['x-forwarded-host'], req.headers.host, (appOrigin(db) || '').replace(/^https?:\/\//, '')].filter(Boolean).map(h => String(h).toLowerCase().replace(/:\d+$/, ''));
+      const asked = String(b.domain || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+      if (asked && own.includes(asked)) return send(res, 400, { error: 'That is this dashboard\'s own address. Use a separate domain (like book.example.com) for the booking site.' });
+      return send(res, 200, { site: saveSite(db, Number(b.propertyId), b) });
+    }
+    case 'POST /api/site/preset': { const b = await readJson(req); return send(res, 200, applyPreset(db, { propertyId: Number(b.propertyId) })); }
     case 'POST /api/site/photos': {
       const b = await readJson(req, 6e6);
       return send(res, 200, { id: addPhoto(db, Number(b.propertyId), { dataUrl: b.dataUrl, caption: b.caption }) });
@@ -790,7 +799,7 @@ const server = createServer(async (req, res) => {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' });
         return res.end(renderSite(db, site, { base, preview: preview || url.searchParams.has('preview'), origin: appOrigin(db) || '' }));
       }
-      if (rest === '/terms') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); return res.end(renderTerms(db, site, { base: base || '/' })); }
+      if (rest === '/terms') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); return res.end(renderTerms(db, site, { base: base || '/', back: site.enabled || preview })); }
       if (rest === '/availability.json') {
         res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'public, max-age=120' });
         return res.end(JSON.stringify({ nights: availability(db, site.propertyId) }));
@@ -828,6 +837,8 @@ if (process.env.STR_DEMO && getSetting(db, 'demo') !== '1' && !beds24.connected)
 if (beds24.connected) clearDemo(db);
 seedEvents(db, localToday(doorSettings(db).tz));
 seedAutomations(db);
+// The owner's own listing fills the booking site as soon as there is one Beds24 property (never over demo data).
+try { if (getSetting(db, 'demo') !== '1') applyPreset(db); } catch (e) { console.error('built-in listing failed:', e.message); }
 
 // No password configured -> only reachable from this machine.
 const host = PASSWORD ? '0.0.0.0' : '127.0.0.1';
