@@ -110,9 +110,9 @@ const doorBadge = b => {
   const bad = d.perLock.filter(l => !['set', 'scheduled'].includes(l.state));
   return ` <span class="code ${d.ok ? '' : 'bad'}" title="${esc(d.perLock.map(l => `${l.lock}: ${l.label}`).join('\n'))}">🔑 ${esc(d.code)}${d.ok ? '' : ' ⚠'}</span>`;
 };
-const personRow = b => `<li><span>${esc(b.guest_name || 'Guest')} ${tag(b.channel)}${doorBadge(b)}<br><span class="sub">${esc(b.property_name)} · ${esc(b.room_name)}</span></span><span class="sub">${fmtDate(b.arrival)} → ${fmtDate(b.departure)}</span></li>`;
-const listCard = (title, rows) => `<div class="card"><h3>${title} (${rows.length})</h3>${rows.length ? `<ul class="list">${rows.map(personRow).join('')}</ul>` : '<div class="empty">None</div>'}</div>`;
-const kpi = (title, big, sub) => `<div class="card"><h3>${title}</h3><div class="big">${big}</div><div class="sub">${sub}</div></div>`;
+const personRow = (b, note = '') => `<li><span>${esc(b.guest_name || 'Guest')} ${tag(b.channel)}${doorBadge(b)}<br><span class="sub">${esc(b.property_name)} · ${esc(b.room_name)}</span></span><span class="sub">${note}${fmtDate(b.arrival)} → ${fmtDate(b.departure)}</span></li>`;
+const kpi = (title, big, sub, meter) => `<div class="card"><h3>${title}</h3><div class="big">${big}</div>${meter == null ? '' : `<div class="meter"><i style="width:${Math.max(0, Math.min(100, meter * 100))}%"></i></div>`}<div class="sub">${sub}</div></div>`;
+const MONTH_ABBR = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 async function dashboard() {
   const s = await api('/summary?' + q());
@@ -120,7 +120,18 @@ async function dashboard() {
   const max = Math.max(...s.months.map(m => m.revenue), 1);
   const byHand = (s.automationIssues || []).filter(i => i.status === 'manual'), stuck = (s.automationIssues || []).filter(i => i.status !== 'manual');
   const ch = Object.entries(s.thisMonth.byChannel).sort((a, b) => b[1].revenue - a[1].revenue);
+  const day = new Date(s.today + 'T00:00:00Z'), monthName = day.toLocaleDateString(undefined, { month: 'long', timeZone: 'UTC' });
+  const count = (n, one) => `${n || 'No'} ${one}${n === 1 ? '' : 's'}`;
+  const turning = new Set(s.turnovers.map(b => b.room_id));
+  const section = (title, rows, note) => rows.length ? `<div class="sect">${title}</div><ul class="list">${rows.map(b => personRow(b, note(b))).join('')}</ul>` : '';
+  const todayRows = section('Checking out', s.departures, b => `<span class="when out">${turning.has(b.room_id) ? 'Same-day turnover' : 'Out today'}</span><br>`)
+    + section('Arriving', s.arrivals, () => '<span class="when in">In today</span><br>')
+    + section('Staying', s.inHouse, () => '');
   view.innerHTML = `
+    <div class="dhead"><div><h1>${day.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric', timeZone: 'UTC' })}</h1>
+      <div class="sub">${count(s.arrivals.length, 'arrival')} · ${count(s.departures.length, 'departure').toLowerCase()} · ${s.inHouse.length} in house${s.turnovers.length ? ` · <b class="warn">${count(s.turnovers.length, 'same-day turnover').toLowerCase()}</b>` : ''}</div></div>
+      <div class="pills">${status.unreadMessages ? `<a class="pill" href="#/inbox"><i></i>${status.unreadMessages} unread message${status.unreadMessages === 1 ? '' : 's'}</a>` : ''}
+        ${s.pending ? `<a class="pill amber" href="#/bookings"><i></i>${s.pending} request${s.pending === 1 ? '' : 's'} to answer</a>` : ''}</div></div>
     ${byHand.length ? `<div class="notice"><b>${byHand.length} message${byHand.length === 1 ? '' : 's'} to send by hand</b> <span class="sub" style="color:inherit">Beds24 can't deliver messages to direct guests, so these are yours to email or text.</span><ul>${byHand.map(i =>
       `<li><a href="#/inbox/${i.booking_id}">${esc(i.automation)} for ${esc(i.guest_name || 'a guest')}</a>${i.scheduled_at ? ` <span class="sub" style="color:inherit">due ${fmtDate(i.scheduled_at.slice(0, 10))}</span>` : ''}</li>`).join('')}</ul></div>` : ''}
     ${stuck.length ? `<div class="notice bad-notice"><b>Automated messages need attention</b> <a href="#/automations">Open Automations</a><ul>${stuck.map(i =>
@@ -130,26 +141,29 @@ async function dashboard() {
     ${s.doorAlerts?.length ? `<div class="notice bad-notice"><b>Door codes need attention</b> <a href="#/locks">Open Locks</a><ul>${s.doorAlerts.map(a =>
       `<li>${esc(a.guest || 'Guest')} arriving ${fmtDate(a.arrival)}: ${esc(a.problem)}</li>`).join('')}</ul></div>` : ''}
     <div class="grid">
-      ${kpi('Occupancy · this month', pct(s.thisMonth.occupancy), `${s.thisMonth.nights} of ${s.thisMonth.available} nights`)}
-      ${kpi('Revenue · this month', money(s.thisMonth.revenue), `ADR ${money(s.thisMonth.adr)} · RevPAR ${money(s.thisMonth.revpar)}`)}
-      ${kpi('Next 30 days', pct(s.next30.occupancy), `${money(s.next30.revenue)} on the books`)}
-      ${kpi('Last 30 days', pct(s.last30.occupancy), money(s.last30.revenue))}
-      ${s.pending ? kpi('Pending requests', s.pending, 'Need a response') : ''}
-      ${status.unreadMessages ? `<a class="card kpi-link" href="#/inbox"><h3>Unread messages</h3><div class="big">${status.unreadMessages}</div><div class="sub">Open the inbox →</div></a>` : ''}
+      ${kpi(`Occupancy · ${monthName}`, pct(s.thisMonth.occupancy), `${s.thisMonth.nights} of ${s.thisMonth.available} nights booked`, s.thisMonth.occupancy)}
+      ${kpi(`Revenue · ${monthName}`, money(s.thisMonth.revenue), `ADR ${money(s.thisMonth.adr)} · RevPAR ${money(s.thisMonth.revpar)}`)}
+      ${kpi('Next 30 days', pct(s.next30.occupancy), `${money(s.next30.revenue)} on the books`, s.next30.occupancy)}
+      ${kpi('Last 30 days', money(s.last30.revenue), `${pct(s.last30.occupancy)} occupancy · ADR ${money(s.last30.adr)}`)}
     </div>
-    <div class="cols">
-      ${listCard('Arriving today', s.arrivals)}${listCard('Departing today', s.departures)}
-      ${listCard('In house', s.inHouse)}${listCard('Arrivals · next 14 days', s.upcoming)}
-      <div class="card"><h3>Same-day turnovers (${s.turnovers.length})</h3>${s.turnovers.length ? `<ul class="list">${s.turnovers.map(personRow).join('')}</ul>` : '<div class="empty">None today</div>'}</div>
-      <div class="card"><h3>Revenue by month (faded = forecast)</h3><div class="bars">${s.months.map(m =>
-        `<div class="bar ${m.future ? 'future' : ''}" title="${m.month}: ${money(m.revenue)}, ${pct(m.occupancy)} occ"><i style="height:${(m.revenue / max) * 100}%"></i>${m.month.slice(5)}</div>`).join('')}</div></div>
-      ${s.home ? `<a class="card kpi-link home-card" href="#/home"><h3>Smart home</h3>${s.home.alerts.length ? `<ul class="list bad">${s.home.alerts.map(a => `<li>${esc(a)}</li>`).join('')}</ul>` : '<div class="ok sub">No alerts</div>'}
-        ${s.home.error ? `<div class="sub bad">${esc(s.home.error)}</div>` : ''}
-        <ul class="list">${s.home.thermostats.map(t => `<li><span>${esc(t.name)}</span><span>${t.current != null ? Math.round(t.current) + '°F' : '—'} <span class="sub">set ${t.target != null ? Math.round(t.target) + '°' : t.low != null ? `${Math.round(t.low)}–${Math.round(t.high)}°` : esc(t.state)}</span></span></li>`).join('')}
-        ${s.home.temps.map(t => `<li><span>${esc(t.name)}</span><span>${t.value != null ? Math.round(t.value) + '°F' : '—'}</span></li>`).join('')}
-        ${s.home.locks.map(l => `<li><span>${esc(l.name)}</span><span class="chip ${l.state === 'locked' ? 'set' : 'error'}">${esc(l.state || '—')}</span></li>`).join('')}</ul></a>` : ''}
-      <div class="card"><h3>This month by channel</h3>${ch.length ? `<ul class="list">${ch.map(([c, v]) =>
-        `<li><span>${tag(c)}</span><span>${money(v.revenue)} <span class="sub">· ${v.nights} nights</span></span></li>`).join('')}</ul>` : '<div class="empty">No bookings</div>'}</div>
+    <div class="dash">
+      <div class="stack">
+        <div class="card"><h3>Today</h3>${todayRows || '<div class="empty">Nobody arriving, leaving or staying today.</div>'}</div>
+        <div class="card"><h3>Arriving in the next 14 days (${s.upcoming.length})</h3>${s.upcoming.length ? `<ul class="list">${s.upcoming.map(b => personRow(b)).join('')}</ul>` : '<div class="empty">No arrivals in the next two weeks.</div>'}</div>
+      </div>
+      <div class="stack">
+        <div class="card"><h3>Revenue by month</h3><div class="bars">${s.months.map(m =>
+          `<div class="bar ${m.future ? 'future' : ''} ${m.month === s.today.slice(0, 7) ? 'cur' : ''}" title="${m.month}: ${money(m.revenue)}, ${pct(m.occupancy)} occupancy"><i style="height:${(m.revenue / max) * 100}%"></i>${MONTH_ABBR[+m.month.slice(5) - 1]}</div>`).join('')}</div>
+          <div class="sub" style="margin-top:8px">Lighter bars are months still to come: what's on the books so far.</div></div>
+        <div class="card"><h3>${monthName} by channel</h3>${ch.length ? ch.map(([c, v]) =>
+          `<div class="chrow"><div class="top"><span>${tag(c)}</span><span><b>${money(v.revenue)}</b> <span class="sub">· ${v.nights} night${v.nights === 1 ? '' : 's'} · ${s.thisMonth.revenue ? Math.round(v.revenue / s.thisMonth.revenue * 100) : 0}%</span></span></div>
+           <div class="meter"><i class="${esc(c)}" style="width:${s.thisMonth.revenue ? v.revenue / s.thisMonth.revenue * 100 : 0}%"></i></div></div>`).join('') : '<div class="empty">No bookings this month.</div>'}</div>
+        ${s.home ? `<a class="card kpi-link home-card" href="#/home"><h3>Smart home</h3>${s.home.alerts.length ? `<ul class="list bad">${s.home.alerts.map(a => `<li>${esc(a)}</li>`).join('')}</ul>` : '<div class="ok sub">No alerts</div>'}
+          ${s.home.error ? `<div class="sub bad">${esc(s.home.error)}</div>` : ''}
+          <ul class="list">${s.home.thermostats.map(t => `<li><span>${esc(t.name)}</span><span>${t.current != null ? Math.round(t.current) + '°F' : '—'} <span class="sub">set ${t.target != null ? Math.round(t.target) + '°' : t.low != null ? `${Math.round(t.low)}–${Math.round(t.high)}°` : esc(t.state)}</span></span></li>`).join('')}
+          ${s.home.temps.map(t => `<li><span>${esc(t.name)}</span><span>${t.value != null ? Math.round(t.value) + '°F' : '—'}</span></li>`).join('')}
+          ${s.home.locks.map(l => `<li><span>${esc(l.name)}</span><span class="chip ${l.state === 'locked' ? 'set' : 'error'}">${esc(l.state || '—')}</span></li>`).join('')}</ul></a>` : ''}
+      </div>
     </div>`;
 }
 
@@ -1015,12 +1029,12 @@ function guardPanel(P) {
   if (!G || P.needsBase) return '';
   const day = d => new Date(d + 'T00:00:00Z').toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
   const toggle = `<label><input type="checkbox" id="gon" ${S.guard ? 'checked' : ''}> <b>Rate guard</b>: price every night as it comes into the booking window</label>`;
-  if (!G.on) return `<div class="card"><h3>Rate guard</h3>${toggle}
+  if (!G.on) return `<div class="card guard"><h3>Rate guard</h3>${toggle}
     <div class="notice" style="margin:8px 0 0">Off. A night nobody has priced sells at whatever default Beds24 or the channel holds, which is how a busy weekend goes at an ordinary rate.</div></div>`;
   const a = G.acted, shown = G.review.slice(0, 8), n = G.review.length;
   const kinds = [['lastYear', 'below the same night a year earlier'], ['event', 'below an event\'s rate'], ['missing', 'with no price']]
     .filter(([k]) => G.counts[k]).map(([k, l]) => `${G.counts[k]} ${l}`).join(', ');
-  return `<div class="card"><h3>Rate guard</h3>${toggle}
+  return `<div class="card guard"><h3>Rate guard</h3>${toggle}
     <div class="sub">Looks ${G.horizon} days ahead, further than guests can book, so each night has its price before it opens: never less than the same night a year earlier. It only fills in or raises.
       ${G.lastRun ? `Last checked ${fmtDate(G.lastRun.slice(0, 10))}; priced through ${day(G.through)}.` : P.canWrite ? 'First check runs with the next sync.' : ''}</div>
     ${G.error ? `<div class="notice bad-notice" style="margin:8px 0 0"><b>Not running.</b> ${esc(G.error)}</div>` : ''}
