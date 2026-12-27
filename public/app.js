@@ -25,8 +25,9 @@ async function api(path, opts = {}) {
   const res = await fetch('/api' + path, { ...opts, body: opts.body && JSON.stringify(opts.body), headers: { 'content-type': 'application/json' } });
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && data.error === 'Login required') { showLogin(); throw new Error('login'); }
-  if (load && seq !== renderSeq) throw new Error('stale');
+  if (load && !opts.always && seq !== renderSeq) throw new Error('stale');
   if (!res.ok) throw new Error(data.error || `Request failed (${res.status}${res.statusText ? ' ' + res.statusText : ''})`);
+  opts.seen?.(res.headers);
   return data;
 }
 const prop = () => $('#prop').value;
@@ -42,43 +43,62 @@ let stickyBanner = '';
 // (an open automation editor, a half-filled lock or pricing form) are carried over, so toggling a switch next to
 // them can't wipe ten minutes of typing. Taken when the change starts, put back once the page has redrawn.
 let drafts = null;
+let shown = null;   // the route whose page is in the view (the address can already be the next one while it loads)
 const routeOf = () => location.hash.replace(/^#\/?/, '').split('?')[0].split('/');
-const formKey = f => f.id || `${f.className}:${f.dataset.form ?? f.dataset.prop ?? f.dataset.pid ?? ''}`;
-const fieldKey = el => el.type === 'checkbox' || el.type === 'radio' ? `${el.name}=${el.value}` : el.name;
+// A form that belongs to one room, property or expense carries that in data-ctx, so its typed values can only come
+// back into the same one: never into another room's form that happens to be drawn next.
+const formKey = f => `${f.id || f.className}:${f.dataset.form ?? f.dataset.prop ?? f.dataset.pid ?? f.dataset.ctx ?? ''}`;
+const isBox = el => el.type === 'checkbox' || el.type === 'radio';
 const defaultOf = el => el.tagName === 'SELECT' ? ([...el.options].find(o => o.defaultSelected) || el.options[0])?.value : el.defaultValue;
+const changed = el => isBox(el) ? el.checked !== el.defaultChecked : el.value !== defaultOf(el);
+// A form's fields with a key each. Fields sharing a name (rows of name/value pairs) are told apart by position.
+const fields = f => { const n = {}; return [...f.elements].filter(el => el.name && !['file', 'submit', 'button', 'reset'].includes(el.type)).map(el => {
+  const k = isBox(el) ? `${el.name}=${el.value}` : el.name; n[k] = (n[k] || 0) + 1; return [el, n[k] > 1 ? `${k}#${n[k]}` : k]; }); };
+const dirty = (f, skip = []) => !!f && fields(f).some(([el]) => !skip.includes(el.name) && changed(el));
+// except: the form (or table row) being saved; its values come back from the server.
 function takeDrafts(except) {
-  drafts = { route: routeOf()[0], forms: {} };
-  for (const f of view.querySelectorAll('form')) {
-    if (f === except) continue;
-    for (const el of f.elements) {
-      if (!el.name || ['file', 'submit', 'button', 'reset'].includes(el.type)) continue;
-      const box = el.type === 'checkbox' || el.type === 'radio';
-      if (box ? el.checked !== el.defaultChecked : el.value !== defaultOf(el)) (drafts.forms[formKey(f)] ||= {})[fieldKey(el)] = box ? el.checked : el.value;
-    }
+  drafts = { route: shown, forms: {} };
+  for (const f of view.querySelectorAll('form')) for (const [el, k] of fields(f)) {
+    if (!except?.contains(el) && changed(el)) (drafts.forms[formKey(f)] ||= {})[k] = isBox(el) ? el.checked : el.value;
   }
 }
 function restoreDrafts(route) {
   if (!drafts || drafts.route !== route) return;
-  for (const f of view.querySelectorAll('form')) for (const [k, v] of Object.entries(drafts.forms[formKey(f)] || {})) {
-    const el = [...f.elements].find(x => fieldKey(x) === k);
-    if (!el) continue;
-    if (typeof v === 'boolean') el.checked = v; else el.value = v;
-    el.dispatchEvent(new Event(el.tagName === 'INPUT' && !['checkbox', 'radio'].includes(el.type) || el.tagName === 'TEXTAREA' ? 'input' : 'change', { bubbles: true }));
+  for (const f of view.querySelectorAll('form')) {
+    const d = drafts.forms[formKey(f)];
+    if (d) for (const [el, k] of fields(f)) {
+      if (!(k in d)) continue;
+      if (typeof d[k] === 'boolean') el.checked = d[k]; else el.value = d[k];
+      el.dispatchEvent(new Event(el.tagName === 'INPUT' && !isBox(el) || el.tagName === 'TEXTAREA' ? 'input' : 'change', { bubbles: true }));
+    }
   }
   drafts = null;
 }
+// A page that redraws itself (a month arrow, a night click, one card saved among several) keeps unsaved fields the
+// same way act() does. A redraw overtaken by a later one, or by a page change, puts nothing back.
+async function redraw(viewFn, except) {
+  takeDrafts(except);
+  const mine = drafts;
+  try { await viewFn(); if (drafts === mine) restoreDrafts(shown); }
+  finally { if (drafts === mine) drafts = null; }
+}
+// Changing room or property draws that one's own form: typed values can't follow, so ask before dropping them.
+const leaveOk = (...forms) => !forms.some(f => dirty(f)) || confirm('You have changes here that aren\'t saved. Discard them?');
 // A form being submitted is the one change act() must not carry a draft for: its saved values come back from the server.
+// (Cleared by a timer, not a microtask: for a real click those run before the form's own submit handler does.)
 let submitting = null;
-view.addEventListener('submit', e => { submitting = e.target; queueMicrotask(() => { submitting = null; }); }, true);
+view.addEventListener('submit', e => { submitting = e.target; setTimeout(() => { submitting = null; }); }, true);
 
 function showLogin() {
   clearInterval(pageTimer); pageTimer = null;   // a poll would redraw the form under a half-typed password
   banner('');                                   // "Working…" from a change that hit the expired session
+  // A session that ran out under a Save: what was typed (the saved form included) is put back after signing in.
+  if (!document.body.classList.contains('signed-out')) takeDrafts();
   document.body.classList.add('signed-out');
-  view.innerHTML = `<form class="card stack login"><h3>Sign in</h3><input type="password" name="password" placeholder="Password" autofocus><button class="primary">Sign in</button><div class="sub" id="lerr"></div></form>`;
+  view.innerHTML = `<form class="card stack login"><h3>Sign in</h3><input type="password" name="password" placeholder="Password" aria-label="Password" autocomplete="current-password" autofocus><button class="primary">Sign in</button><div class="sub" id="lerr"></div></form>`;
   view.querySelector('form').onsubmit = async e => {
     e.preventDefault();
-    try { await api('/login', { method: 'POST', body: { password: e.target.password.value } }); boot(); }
+    try { await api('/login', { method: 'POST', body: { password: e.target.password.value } }); boot(true); }
     catch (err) { $('#lerr').textContent = err.message; }
   };
 }
@@ -90,41 +110,60 @@ const doorBadge = b => {
   const bad = d.perLock.filter(l => !['set', 'scheduled'].includes(l.state));
   return ` <span class="code ${d.ok ? '' : 'bad'}" title="${esc(d.perLock.map(l => `${l.lock}: ${l.label}`).join('\n'))}">🔑 ${esc(d.code)}${d.ok ? '' : ' ⚠'}</span>`;
 };
-const personRow = b => `<li><span>${esc(b.guest_name || 'Guest')} ${tag(b.channel)}${doorBadge(b)}<br><span class="sub">${esc(b.property_name)} · ${esc(b.room_name)}</span></span><span class="sub">${fmtDate(b.arrival)} → ${fmtDate(b.departure)}</span></li>`;
-const listCard = (title, rows) => `<div class="card"><h3>${title} (${rows.length})</h3>${rows.length ? `<ul class="list">${rows.map(personRow).join('')}</ul>` : '<div class="empty">None</div>'}</div>`;
-const kpi = (title, big, sub) => `<div class="card"><h3>${title}</h3><div class="big">${big}</div><div class="sub">${sub}</div></div>`;
+const personRow = (b, note = '') => `<li><span>${esc(b.guest_name || 'Guest')} ${tag(b.channel)}${doorBadge(b)}<br><span class="sub">${esc(b.property_name)} · ${esc(b.room_name)}</span></span><span class="sub">${note}${fmtDate(b.arrival)} → ${fmtDate(b.departure)}</span></li>`;
+const kpi = (title, big, sub, meter) => `<div class="card"><h3>${title}</h3><div class="big">${big}</div>${meter == null ? '' : `<div class="meter"><i style="width:${Math.max(0, Math.min(100, meter * 100))}%"></i></div>`}<div class="sub">${sub}</div></div>`;
+const MONTH_ABBR = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 async function dashboard() {
   const s = await api('/summary?' + q());
   doorInfo = s.doors || {};
   const max = Math.max(...s.months.map(m => m.revenue), 1);
+  const byHand = (s.automationIssues || []).filter(i => i.status === 'manual'), stuck = (s.automationIssues || []).filter(i => i.status !== 'manual');
   const ch = Object.entries(s.thisMonth.byChannel).sort((a, b) => b[1].revenue - a[1].revenue);
+  const day = new Date(s.today + 'T00:00:00Z'), monthName = day.toLocaleDateString(undefined, { month: 'long', timeZone: 'UTC' });
+  const count = (n, one) => `${n || 'No'} ${one}${n === 1 ? '' : 's'}`;
+  const turning = new Set(s.turnovers.map(b => b.room_id));
+  const section = (title, rows, note) => rows.length ? `<div class="sect">${title}</div><ul class="list">${rows.map(b => personRow(b, note(b))).join('')}</ul>` : '';
+  const todayRows = section('Checking out', s.departures, b => `<span class="when out">${turning.has(b.room_id) ? 'Same-day turnover' : 'Out today'}</span><br>`)
+    + section('Arriving', s.arrivals, () => '<span class="when in">In today</span><br>')
+    + section('Staying', s.inHouse, () => '');
   view.innerHTML = `
-    ${s.automationIssues?.length ? `<div class="notice bad-notice"><b>Automated messages need attention</b> <a href="#/automations">Open Automations</a><ul>${s.automationIssues.map(i =>
+    <div class="dhead"><div><h1>${day.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric', timeZone: 'UTC' })}</h1>
+      <div class="sub">${count(s.arrivals.length, 'arrival')} · ${count(s.departures.length, 'departure').toLowerCase()} · ${s.inHouse.length} in house${s.turnovers.length ? ` · <b class="warn">${count(s.turnovers.length, 'same-day turnover').toLowerCase()}</b>` : ''}</div></div>
+      <div class="pills">${status.unreadMessages ? `<a class="pill" href="#/inbox"><i></i>${status.unreadMessages} unread message${status.unreadMessages === 1 ? '' : 's'}</a>` : ''}
+        ${s.pending ? `<a class="pill amber" href="#/bookings"><i></i>${s.pending} request${s.pending === 1 ? '' : 's'} to answer</a>` : ''}</div></div>
+    ${byHand.length ? `<div class="notice"><b>${byHand.length} message${byHand.length === 1 ? '' : 's'} to send by hand</b> <span class="sub" style="color:inherit">Beds24 can't deliver messages to direct guests, so these are yours to email or text.</span><ul>${byHand.map(i =>
+      `<li><a href="#/inbox/${i.booking_id}">${esc(i.automation)} for ${esc(i.guest_name || 'a guest')}</a>${i.scheduled_at ? ` <span class="sub" style="color:inherit">due ${fmtDate(i.scheduled_at.slice(0, 10))}</span>` : ''}</li>`).join('')}</ul></div>` : ''}
+    ${stuck.length ? `<div class="notice bad-notice"><b>Automated messages need attention</b> <a href="#/automations">Open Automations</a><ul>${stuck.map(i =>
       `<li>${esc(i.automation)} to ${esc(i.guest_name || 'a guest')}: ${esc(i.error || i.status)}</li>`).join('')}</ul></div>` : ''}
+    ${s.rateGuard?.length ? `<div class="notice ${s.rateGuard.some(n => n.level === 'bad') ? 'bad-notice' : ''}"><b>Prices need a look</b> <a href="#/pricing">Open Pricing</a><ul>${s.rateGuard.map(n =>
+      `<li>${esc(n.title)}${n.message ? `<br><span class="sub" style="color:inherit">${esc(n.message)}</span>` : ''}</li>`).join('')}</ul></div>` : ''}
     ${s.doorAlerts?.length ? `<div class="notice bad-notice"><b>Door codes need attention</b> <a href="#/locks">Open Locks</a><ul>${s.doorAlerts.map(a =>
       `<li>${esc(a.guest || 'Guest')} arriving ${fmtDate(a.arrival)}: ${esc(a.problem)}</li>`).join('')}</ul></div>` : ''}
     <div class="grid">
-      ${kpi('Occupancy · this month', pct(s.thisMonth.occupancy), `${s.thisMonth.nights} of ${s.thisMonth.available} nights`)}
-      ${kpi('Revenue · this month', money(s.thisMonth.revenue), `ADR ${money(s.thisMonth.adr)} · RevPAR ${money(s.thisMonth.revpar)}`)}
-      ${kpi('Next 30 days', pct(s.next30.occupancy), `${money(s.next30.revenue)} on the books`)}
-      ${kpi('Last 30 days', pct(s.last30.occupancy), money(s.last30.revenue))}
-      ${s.pending ? kpi('Pending requests', s.pending, 'Need a response') : ''}
-      ${status.unreadMessages ? `<a class="card kpi-link" href="#/inbox"><h3>Unread messages</h3><div class="big">${status.unreadMessages}</div><div class="sub">Open the inbox →</div></a>` : ''}
+      ${kpi(`Occupancy · ${monthName}`, pct(s.thisMonth.occupancy), `${s.thisMonth.nights} of ${s.thisMonth.available} nights booked`, s.thisMonth.occupancy)}
+      ${kpi(`Revenue · ${monthName}`, money(s.thisMonth.revenue), `ADR ${money(s.thisMonth.adr)} · RevPAR ${money(s.thisMonth.revpar)}`)}
+      ${kpi('Next 30 days', pct(s.next30.occupancy), `${money(s.next30.revenue)} on the books`, s.next30.occupancy)}
+      ${kpi('Last 30 days', money(s.last30.revenue), `${pct(s.last30.occupancy)} occupancy · ADR ${money(s.last30.adr)}`)}
     </div>
-    <div class="cols">
-      ${listCard('Arriving today', s.arrivals)}${listCard('Departing today', s.departures)}
-      ${listCard('In house', s.inHouse)}${listCard('Arrivals · next 14 days', s.upcoming)}
-      <div class="card"><h3>Same-day turnovers (${s.turnovers.length})</h3>${s.turnovers.length ? `<ul class="list">${s.turnovers.map(personRow).join('')}</ul>` : '<div class="empty">None today</div>'}</div>
-      <div class="card"><h3>Revenue by month (faded = forecast)</h3><div class="bars">${s.months.map(m =>
-        `<div class="bar ${m.future ? 'future' : ''}" title="${m.month}: ${money(m.revenue)}, ${pct(m.occupancy)} occ"><i style="height:${(m.revenue / max) * 100}%"></i>${m.month.slice(5)}</div>`).join('')}</div></div>
-      ${s.home ? `<a class="card kpi-link home-card" href="#/home"><h3>Smart home</h3>${s.home.alerts.length ? `<ul class="list bad">${s.home.alerts.map(a => `<li>${esc(a)}</li>`).join('')}</ul>` : '<div class="ok sub">No alerts</div>'}
-        ${s.home.error ? `<div class="sub bad">${esc(s.home.error)}</div>` : ''}
-        <ul class="list">${s.home.thermostats.map(t => `<li><span>${esc(t.name)}</span><span>${t.current != null ? Math.round(t.current) + '°F' : '—'} <span class="sub">set ${t.target != null ? Math.round(t.target) + '°' : t.low != null ? `${Math.round(t.low)}–${Math.round(t.high)}°` : esc(t.state)}</span></span></li>`).join('')}
-        ${s.home.temps.map(t => `<li><span>${esc(t.name)}</span><span>${t.value != null ? Math.round(t.value) + '°F' : '—'}</span></li>`).join('')}
-        ${s.home.locks.map(l => `<li><span>${esc(l.name)}</span><span class="chip ${l.state === 'locked' ? 'set' : 'error'}">${esc(l.state || '—')}</span></li>`).join('')}</ul></a>` : ''}
-      <div class="card"><h3>This month by channel</h3>${ch.length ? `<ul class="list">${ch.map(([c, v]) =>
-        `<li><span>${tag(c)}</span><span>${money(v.revenue)} <span class="sub">· ${v.nights} nights</span></span></li>`).join('')}</ul>` : '<div class="empty">No bookings</div>'}</div>
+    <div class="dash">
+      <div class="stack">
+        <div class="card"><h3>Today</h3>${todayRows || '<div class="empty">Nobody arriving, leaving or staying today.</div>'}</div>
+        <div class="card"><h3>Arriving in the next 14 days (${s.upcoming.length})</h3>${s.upcoming.length ? `<ul class="list">${s.upcoming.map(b => personRow(b)).join('')}</ul>` : '<div class="empty">No arrivals in the next two weeks.</div>'}</div>
+      </div>
+      <div class="stack">
+        <div class="card"><h3>Revenue by month</h3><div class="bars">${s.months.map(m =>
+          `<div class="bar ${m.future ? 'future' : ''} ${m.month === s.today.slice(0, 7) ? 'cur' : ''}" title="${m.month}: ${money(m.revenue)}, ${pct(m.occupancy)} occupancy"><i style="height:${(m.revenue / max) * 100}%"></i>${MONTH_ABBR[+m.month.slice(5) - 1]}</div>`).join('')}</div>
+          <div class="sub" style="margin-top:8px">Lighter bars are months still to come: what's on the books so far.</div></div>
+        <div class="card"><h3>${monthName} by channel</h3>${ch.length ? ch.map(([c, v]) =>
+          `<div class="chrow"><div class="top"><span>${tag(c)}</span><span><b>${money(v.revenue)}</b> <span class="sub">· ${v.nights} night${v.nights === 1 ? '' : 's'} · ${s.thisMonth.revenue ? Math.round(v.revenue / s.thisMonth.revenue * 100) : 0}%</span></span></div>
+           <div class="meter"><i class="${esc(c)}" style="width:${s.thisMonth.revenue ? v.revenue / s.thisMonth.revenue * 100 : 0}%"></i></div></div>`).join('') : '<div class="empty">No bookings this month.</div>'}</div>
+        ${s.home ? `<a class="card kpi-link home-card" href="#/home"><h3>Smart home</h3>${s.home.alerts.length ? `<ul class="list bad">${s.home.alerts.map(a => `<li>${esc(a)}</li>`).join('')}</ul>` : '<div class="ok sub">No alerts</div>'}
+          ${s.home.error ? `<div class="sub bad">${esc(s.home.error)}</div>` : ''}
+          <ul class="list">${s.home.thermostats.map(t => `<li><span>${esc(t.name)}</span><span>${t.current != null ? Math.round(t.current) + '°F' : '—'} <span class="sub">set ${t.target != null ? Math.round(t.target) + '°' : t.low != null ? `${Math.round(t.low)}–${Math.round(t.high)}°` : esc(t.state)}</span></span></li>`).join('')}
+          ${s.home.temps.map(t => `<li><span>${esc(t.name)}</span><span>${t.value != null ? Math.round(t.value) + '°F' : '—'}</span></li>`).join('')}
+          ${s.home.locks.map(l => `<li><span>${esc(l.name)}</span><span class="chip ${l.state === 'locked' ? 'set' : 'error'}">${esc(l.state || '—')}</span></li>`).join('')}</ul></a>` : ''}
+      </div>
     </div>`;
 }
 
@@ -236,13 +275,19 @@ async function calendarView() {
 async function bookingsView() {
   view.innerHTML = `<div class="toolbar"><input id="bq" placeholder="Search guest, email, ref…" aria-label="Search bookings" size="28">
     <select id="bs" aria-label="Status"><option value="">Any status</option><option>confirmed</option><option>new</option><option>request</option><option>inquiry</option><option>cancelled</option><option>block</option><option value="deleted">deleted in Beds24</option></select>
-    <select id="bc" aria-label="Channel"><option value="">Any channel</option><option>Airbnb</option><option>Booking.com</option><option>VRBO</option><option>Direct</option></select></div>
+    <select id="bc" aria-label="Channel"><option value="">Any channel</option><option>Airbnb</option><option>Booking.com</option><option>VRBO</option><option>Direct</option><option>Other</option></select></div>
+    <div class="sub" id="bmore" hidden style="margin-bottom:8px">Showing the most recent 500 bookings. Search or filter to find older ones.</div>
     <div class="card" style="overflow-x:auto"><table><thead><tr><th>Guest</th><th>Property / room</th><th>Dates</th><th>Nights</th><th>Guests</th><th>Channel</th><th>Status</th><th>Total</th></tr></thead><tbody id="rows"></tbody></table></div>`;
   const load = async () => {
     const live = stamp('bookings');
-    const rows = await api('/bookings?' + q({ q: $('#bq').value, status: $('#bs').value, channel: $('#bc').value }));
+    // The server stops at its newest 500 and says so in a header (the body stays a plain list).
+    let cut = false;
+    const rows = await api('/bookings?' + q({ q: $('#bq').value, status: $('#bs').value, channel: $('#bc').value }), { seen: h => { cut = h.get('x-truncated') === '1'; } });
     if (!live() || !$('#rows')) return;
-    $('#rows').innerHTML = rows.map(b => `<tr title="${esc(b.notes || '')}"><td>${esc(b.guest_name || '—')}<div class="sub">${esc(b.email || '')}</div></td>
+    $('#bmore').hidden = !cut;
+    // Notes open with a tap (a hover tooltip can't be reached on a phone).
+    $('#rows').innerHTML = rows.map(b => `<tr title="${esc(b.notes || '')}"><td>${esc(b.guest_name || '—')}<div class="sub">${esc(b.email || '')}</div>
+      ${b.notes ? `<details class="sub" style="white-space:pre-wrap;max-width:32em"><summary>Notes</summary>${esc(b.notes)}</details>` : ''}</td>
       <td>${esc(b.property_name)}<div class="sub">${esc(b.room_name)}</div></td><td>${fmtDate(b.arrival)} → ${fmtDate(b.departure)}</td><td>${b.nights}</td>
       <td>${b.adults + b.children}</td><td>${tag(b.channel)}${b.source === 'guesty' ? ' <span class="sub" title="Imported from Guesty history">Guesty</span>' : ''}</td><td>${statusTag(b.status)}</td><td>${money(b.price)}</td></tr>`).join('') || '<tr><td colspan="8" class="empty">No bookings</td></tr>';
   };
@@ -310,7 +355,7 @@ async function settingsView() {
   $('#cf').onsubmit = async e => { e.preventDefault(); await act(() => api('/connect', { method: 'POST', body: { inviteCode: e.target.code.value } })); };
   if ($('#demo')) $('#demo').onclick = () => act(() => api('/demo', { method: 'POST' }));
   if ($('#cleardemo')) $('#cleardemo').onclick = () => act(() => api('/demo/clear', { method: 'POST' }));
-  const signOut = path => async () => { try { await api(path, { method: 'POST' }); showLogin(); } catch (err) { fail(err); } };
+  const signOut = path => async () => { try { await api(path, { method: 'POST' }); showLogin(); drafts = null; } catch (err) { fail(err); } };   // signed out on purpose: nothing typed is kept
   if ($('#lo')) $('#lo').onclick = signOut('/logout');
   if ($('#loall')) $('#loall').onclick = () => confirm('Sign out on every phone and browser? Each one has to sign in again.') && signOut('/logout-all')();
   if ($('#dc')) $('#dc').onclick = () => act(() => api('/disconnect', { method: 'POST' }));
@@ -323,7 +368,7 @@ async function settingsView() {
     const f = e.target, body = Object.fromEntries(['enabled', 'messages', 'bookings', 'cancellations', 'problems', 'home', 'pricing', 'preview'].filter(k => f.elements[k]).map(k => [k, f.elements[k].checked]));
     body.server = f.server.value;
     if (f.token.value.trim()) body.token = f.token.value.trim();
-    try { await api('/notify', { method: 'POST', body }); await settingsView(); banner(body.enabled ? 'Notifications are on.' : 'Notification settings saved.', 'ok'); }
+    try { await api('/notify', { method: 'POST', body }); await redraw(settingsView, f); banner(body.enabled ? 'Notifications are on.' : 'Notification settings saved.', 'ok'); }
     catch (err) { if (err.message !== 'login') banner(err.message, true); }
   };
   $('#ntest').onclick = async () => {
@@ -334,7 +379,7 @@ async function settingsView() {
   };
   $('#nnew').onclick = async () => {
     if (!confirm('Make a new topic name? Phones subscribed to the current one will stop getting alerts until they subscribe to the new one.')) return;
-    try { await api('/notify/new-topic', { method: 'POST' }); await settingsView(); banner('New topic created. Subscribe to it in ntfy on each phone.', 'ok'); }
+    try { await api('/notify/new-topic', { method: 'POST' }); await redraw(settingsView); banner('New topic created. Subscribe to it in ntfy on each phone.', 'ok'); }
     catch (err) { if (err.message !== 'login') banner(err.message, true); }
   };
   $('#aikey').onsubmit = async e => {
@@ -342,7 +387,7 @@ async function settingsView() {
     const key = e.target.key.value.trim();
     if (!key) return;
     const btn = e.target.querySelector('.primary'); btn.disabled = true; btn.textContent = 'Checking…';
-    try { await api('/ai/key', { method: 'POST', body: { apiKey: key } }); await boot(true); banner('Anthropic API key saved. AI features are on.', 'ok'); }
+    try { await api('/ai/key', { method: 'POST', body: { apiKey: key } }); takeDrafts(e.target); await boot(true); banner('Anthropic API key saved. AI features are on.', 'ok'); }
     catch (err) { if (err.message !== 'login') { banner(err.message, true); btn.disabled = false; btn.textContent = 'Save key'; } }
   };
   if ($('#airm')) $('#airm').onclick = () => confirm('Remove the Anthropic API key? AI features will switch off.') && act(() => api('/ai/key', { method: 'POST', body: { apiKey: '' } }));
@@ -377,10 +422,12 @@ function renderGuestyPreview(csv, { summary: s, rooms }) {
       <li><span>Statuses in file</span><span class="sub">${counts(s.statuses)}</span></li>
       ${s.nightsMismatch ? `<li><span>Night counts that didn't match dates</span><span class="sub">${s.nightsMismatch} (dates were used)</span></li>` : ''}
     </ul>
-    ${listings.map(l => `<label class="sub">Guesty listing <b>${esc(l)}</b> (${s.listings[l]}) belongs to: ${select(l)}</label>`).join('')}
+    ${listings.map(l => rooms.length ? `<label class="sub">Guesty listing <b>${esc(l)}</b> (${s.listings[l]}) belongs to: ${select(l)}</label>`
+      : `<div class="sub">Guesty listing <b>${esc(l)}</b> (${s.listings[l]}): kept as its own property for now. It moves onto your Beds24 property once Beds24 is connected (when Beds24 has one room).</div>`).join('')}
     <button class="primary" id="gimp" ${s.imported ? '' : 'disabled'}>Import ${s.imported} stays</button>`;
   $('#gimp').onclick = () => {
-    const mapping = Object.fromEntries([...document.querySelectorAll('[data-listing]')].map(x => [x.dataset.listing, x.value]));
+    // With nothing to choose between (Beds24 not connected yet) no choice is sent: "new" would mean "keep it separate for good".
+    const mapping = Object.fromEntries([...document.querySelectorAll('select[data-listing]')].map(x => [x.dataset.listing, x.value]));
     act(async () => {
       const r = await api('/import/guesty', { method: 'POST', body: { csv, mapping } });
       alert(`Imported ${r.imported} stays from Guesty.` + (r.duplicates ? ` ${r.duplicates} were already in Beds24 and were skipped.` : ''));
@@ -451,9 +498,9 @@ async function ratesView() {
       `<li><span>${c.ok ? '<span class="ok">✓</span>' : '<span class="bad">✗</span>'} ${esc(c.summary)} <span class="sub">· ${fmtDate(c.date_from)} → ${fmtDate(c.date_to)} · ${c.nights} night${c.nights > 1 ? 's' : ''}${c.error ? ' · ' + esc(c.error) : ''}</span></span>
        <span class="sub">${new Date(c.at).toLocaleString()}</span></li>`).join('')}</ul>` : '<div class="empty">No changes made from this app yet.</div>'}</div>`;
 
-  const shift = n => { ratesState.start = addMonths(ratesState.start, n); ratesView(); };
+  const shift = n => { ratesState.start = addMonths(ratesState.start, n); redraw(ratesView); };
   $('#rprev').onclick = () => shift(-1); $('#rnext').onclick = () => shift(1);
-  $('#rtoday').onclick = () => { ratesState.start = today.slice(0, 8) + '01'; ratesView(); };
+  $('#rtoday').onclick = () => { ratesState.start = today.slice(0, 8) + '01'; redraw(ratesView); };
   if ($('#rroom')) $('#rroom').onchange = e => { ratesState.room = Number(e.target.value); ratesView(); };
   const form = $('#rform');
   const readForm = () => ({
@@ -626,7 +673,7 @@ const timeAgo = t => {
   const s = (Date.now() - Date.parse(t)) / 1000;
   return s < 3600 ? `${Math.max(1, Math.round(s / 60))}m` : s < 86400 ? `${Math.round(s / 3600)}h` : s < 604800 ? `${Math.round(s / 86400)}d` : new Date(t).toLocaleDateString();
 };
-const fill = (body, vars) => body.replace(/\{(\w+)\}/g, (m, k) => (vars[k] !== undefined && vars[k] !== '' ? String(vars[k]) : m));
+const fill = (body, vars) => body.replace(/\{\{\s*(\w+)\s*\}\}|\{\s*(\w+)\s*\}/g, (m, a, b) => { const v = vars[a || b]; return v !== undefined && v !== null && v !== '' ? String(v).replace(/[{}]/g, '') : m; });
 
 async function inboxView() {
   const seq = renderSeq;
@@ -715,6 +762,51 @@ const messagesHtml = th => th.messages.map(m => {
     <div class="meta">${esc(who)} · ${new Date(m.time).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</div></div>`;
 }).join('') || '<div class="empty" style="text-align:center;padding:20px">No messages in this conversation yet.</div>';
 
+// A guest Beds24 can't message (a direct booking). The owner emails or texts instead: the guest's contact details,
+// each automated message that is waiting (ready to copy, or to open in the phone's mail or messages app), and a box
+// for anything else.
+const handLinks = (h, text, subject) => `${h.email ? `<a class="btn" href="mailto:${encodeURIComponent(h.email).replace(/%40/g, '@')}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(text)}">Email</a>` : ''}
+  ${h.phone ? `<a class="btn" href="sms:${h.phone.replace(/[^\d+]/g, '')}?&body=${encodeURIComponent(text)}">Text</a>` : ''}`;
+function byHandHtml(th) {
+  const h = th.byHand, b = th.booking, subject = `Your stay${b.property_name ? ' at ' + b.property_name : ''}`;
+  const who = b.channel === 'Direct' ? 'direct guests' : `${b.channel || 'these'} guests`;
+  return `<div class="composer byhand">
+    <div class="notice" style="margin:0 0 8px">Beds24 can't deliver messages to ${esc(who)} (only Airbnb, Booking.com and VRBO). Email or text ${esc(b.guest_name?.split(' ')[0] || 'the guest')} yourself:
+      ${h.email ? `<a href="mailto:${encodeURIComponent(h.email).replace(/%40/g, '@')}">${esc(h.email)}</a>` : ''}${h.email && h.phone ? ' · ' : ''}${h.phone ? `<a href="tel:${h.phone.replace(/[^\d+]/g, '')}">${esc(h.phone)}</a>` : ''}${!h.email && !h.phone ? '<b>the booking has no email or phone number: add one in Beds24.</b>' : ''}</div>
+    ${h.messages.map((m, i) => `<div class="handmsg" data-i="${i}"><div class="toolbar" style="margin:0 0 4px"><b>${esc(m.automation)}</b><span class="sub">${m.scheduled_at ? 'due ' + new Date(m.scheduled_at).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : ''}</span></div>
+      <div class="handbody">${esc(m.body || '').replace(/\n/g, '<br>')}</div>
+      <div class="toolbar" style="margin:6px 0 0"><button type="button" data-copy="${i}">Copy</button>${handLinks(h, m.body || '', subject)}
+        <button type="button" class="primary" data-handsent="${i}" style="margin-left:auto">I've sent it</button></div></div>`).join('')}
+    <textarea id="htext" rows="3" maxlength="5000" placeholder="Anything else to say? Write it here, then email or text it.">${esc(inbox.drafts[th.bookingId] || '')}</textarea>
+    <div class="toolbar" style="margin:6px 0 0"><select id="hreply"><option value="">Insert saved reply…</option>${inbox.replies.map(r => `<option value="${r.id}">${esc(r.title)}</option>`).join('')}</select>
+      <span style="margin-left:auto"></span><button type="button" id="hcopy">Copy</button><span id="hlinks">${handLinks(h, inbox.drafts[th.bookingId] || '', subject)}</span></div></div>`;
+}
+function wireByHand(th, id) {
+  const h = th.byHand, pane = $('#ithread'), subject = `Your stay${th.booking.property_name ? ' at ' + th.booking.property_name : ''}`;
+  const copy = async (text, btn) => {
+    try { await navigator.clipboard.writeText(text); btn.textContent = 'Copied'; } catch { btn.textContent = 'Select and copy it'; }
+    setTimeout(() => { btn.textContent = 'Copy'; }, 2000);
+  };
+  pane.querySelectorAll('[data-copy]').forEach(b => b.onclick = () => copy(h.messages[+b.dataset.copy].body || '', b));
+  pane.querySelectorAll('[data-handsent]').forEach(b => b.onclick = async () => {
+    const m = h.messages[+b.dataset.handsent];
+    b.disabled = true;
+    try {
+      await api('/automations/manual-sent', { method: 'POST', body: { automationId: m.automation_id, bookingId: id, key: m.key } });
+      if (inbox.booking === id) renderThread(await api('/inbox/thread?booking=' + id));
+    } catch (err) { b.disabled = false; if (err.message !== 'login') banner(err.message, true); }
+  });
+  const ta = $('#htext');
+  const sync = () => { inbox.drafts[id] = ta.value; $('#hlinks').innerHTML = handLinks(h, ta.value, subject); };
+  ta.oninput = sync;
+  $('#hcopy').onclick = e => copy(ta.value, e.target);
+  $('#hreply').onchange = e => {
+    const r = inbox.replies.find(x => x.id === +e.target.value);
+    if (r) { ta.value = (ta.value ? ta.value + '\n\n' : '') + r.body.replace(/\{(\w+)\}/g, (m0, k) => (th.vars?.[k] ? th.vars[k] : m0)); sync(); }
+    e.target.value = '';
+  };
+}
+
 function renderThread(th) {
   // The booking this pane shows. Send, reload, drafts and AI drafts use it, never whichever conversation is
   // selected by the time a button is pressed: a reply must reach the guest whose thread is on screen.
@@ -730,7 +822,7 @@ function renderThread(th) {
         ${th.door ? ` · 🔑 <b class="code">${esc(th.door.code)}</b>` : ''}</div></div>
       <button id="ireload" title="Check for new messages" style="margin-left:auto">↻</button></div>
     <div class="msgs" id="imsgs">${messagesHtml(th)}</div>
-    ${th.canReply ? `<div class="composer">
+    ${th.canReply && th.canMessage !== false ? `<div class="composer">
       <div class="toolbar" style="margin:0 0 6px"><select id="ireply"><option value="">Insert saved reply…</option>${inbox.replies.map(r => `<option value="${r.id}">${esc(r.title)}</option>`).join('')}</select>
         <a href="#" id="imanage" class="sub">${inbox.manage ? 'Hide saved replies' : 'Edit saved replies'}</a></div>
       ${status.ai ? `<div class="toolbar" style="margin:0 0 6px"><input id="iaihint" placeholder="Anything the draft should say? (optional)" style="flex:1;min-width:0" maxlength="2000">
@@ -739,8 +831,10 @@ function renderThread(th) {
       <div class="toolbar" style="margin:6px 0 0"><span class="sub" id="inote">${channelNote}</span>
         <span class="sub" id="icount" style="margin-left:auto"></span><button class="primary" id="isend">Send</button></div>
       <div id="imgr"></div></div>`
+    : th.byHand ? byHandHtml(th)
     : `<div class="sub" style="padding:10px">${b ? 'Replies can only be sent on Beds24 bookings (this one was imported from Guesty).' : 'This booking isn\'t in the app yet; press Sync.'}</div>`}`;
   scrollThread();
+  if (th.byHand) wireByHand(th, id);
   // Back through history when the list is the previous entry (opened from it); a deep link from a notification has
   // nothing behind it, so go to the list directly. Either way the hash change redraws the inbox without a thread.
   $('#iback').onclick = () => { if (history.state?.list) history.back(); else location.hash = '#/inbox'; };
@@ -748,7 +842,7 @@ function renderThread(th) {
     try { const t2 = await api('/inbox/reload', { method: 'POST', body: { bookingId: id } }); if (inbox.booking === id && $('#imsgs')) { $('#imsgs').innerHTML = messagesHtml(t2); scrollThread(); } }
     catch (err) { if (err.message !== 'login') banner(err.message, true); }
   };
-  if (!th.canReply) return;
+  if (!th.canReply || th.canMessage === false) return;
   const ta = $('#itext');
   const count = () => { $('#icount').textContent = ta.value.length > 4000 ? `${ta.value.length}/5000` : ''; inbox.drafts[id] = ta.value; };
   ta.oninput = count; count();
@@ -929,6 +1023,31 @@ function kpiTiles(P) {
       <div class="sub">${recAvg != null ? `Recommended avg ${money(recAvg)}${curAvg != null ? ` · Beds24 avg ${money(curAvg)}` : ''}` : 'Fully booked'}</div></div></div>`;
 }
 
+// The rate guard's card: what it watches, what it last did, and the nights waiting for the owner's say-so.
+function guardPanel(P) {
+  const G = P.guard, S = P.settings;
+  if (!G || P.needsBase) return '';
+  const day = d => new Date(d + 'T00:00:00Z').toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+  const toggle = `<label><input type="checkbox" id="gon" ${S.guard ? 'checked' : ''}> <b>Rate guard</b>: price every night as it comes into the booking window</label>`;
+  if (!G.on) return `<div class="card guard"><h3>Rate guard</h3>${toggle}
+    <div class="notice" style="margin:8px 0 0">Off. A night nobody has priced sells at whatever default Beds24 or the channel holds, which is how a busy weekend goes at an ordinary rate.</div></div>`;
+  const a = G.acted, shown = G.review.slice(0, 8), n = G.review.length;
+  const kinds = [['lastYear', 'below the same night a year earlier'], ['event', 'below an event\'s rate'], ['missing', 'with no price']]
+    .filter(([k]) => G.counts[k]).map(([k, l]) => `${G.counts[k]} ${l}`).join(', ');
+  return `<div class="card guard"><h3>Rate guard</h3>${toggle}
+    <div class="sub">Looks ${G.horizon} days ahead, further than guests can book, so each night has its price before it opens: never less than the same night a year earlier. It only fills in or raises.
+      ${G.lastRun ? `Last checked ${fmtDate(G.lastRun.slice(0, 10))}; priced through ${day(G.through)}.` : P.canWrite ? 'First check runs with the next sync.' : ''}</div>
+    ${G.error ? `<div class="notice bad-notice" style="margin:8px 0 0"><b>Not running.</b> ${esc(G.error)}</div>` : ''}
+    ${G.farError ? `<div class="notice" style="margin:8px 0 0">Beds24 wouldn't return nights more than a year ahead (${esc(G.farError)}), so only the next 12 months are guarded.</div>` : ''}
+    ${a ? `<div class="sub" style="margin-top:6px">${fmtDate(a.day)}: priced ${a.nights} newly opened night${a.nights === 1 ? '' : 's'} (${fmtDate(a.from)}${a.to !== a.from ? ' to ' + fmtDate(a.to) : ''})${a.raised?.length ? `. <b>${a.raised.length}</b> had a price that was too low, e.g. ${day(a.raised[0].date)}: ${money(a.raised[0].from)} → ${money(a.raised[0].to)}` : ''}.${a.warnings?.length ? ` <span class="warn">${esc(a.warnings.join(' '))}</span>` : ''}</div>` : ''}
+    <hr>${n ? `<div><b>${n} night${n === 1 ? '' : 's'} already on sale to look at</b> <span class="sub">(${kinds})</span></div>
+      <div class="tscroll"><table class="pv"><tr><th>Night</th><th>Now</th><th>Would be</th><th>Why</th></tr>${shown.map(r => `<tr><td>${day(r.date)}</td><td>${r.current > 0 ? money(r.current) : '—'}</td><td><b>${money(r.price)}</b></td><td class="sub">${esc(r.why)}</td></tr>`).join('')}
+        ${n > shown.length ? `<tr><td colspan="4" class="sub">…and ${n - shown.length} more</td></tr>` : ''}</table></div>
+      <div class="toolbar" style="margin:8px 0 0"><button class="primary" id="graise" ${P.canWrite ? '' : 'disabled'}>Raise ${n === 1 ? 'it' : `all ${n}`}</button><button id="gdismiss">Leave them as they are</button></div>
+      <div class="sub">These were on sale before the guard first looked, so it won't change them without you. Raising never lowers a price or touches a booked night.</div>`
+    : '<div class="ok">Every open night in view has a price, and none is below the same night a year earlier or an event\'s rate.</div>'}</div>`;
+}
+
 function eventsPanel(P) {
   const S = P.scout, today = P.today, horizon = P.next90.at(-1)?.date || today;
   const sug = P.suggestions;
@@ -971,7 +1090,7 @@ function signalsPanel(P) {
     <div class="sub" style="margin:10px 0 4px"><b>Guests asking</b> <span class="sub">(inquiries and booking requests, last 45 days)</span></div>
     ${asked.length ? `<ul class="list">${asked.map(a => `<li><span>${nightsLabel(a.arrival, addDaysISO(a.departure, -1))} ${tag(a.channel || 'Other')}</span><span class="sub">${a.kind === 'request' ? 'Request' : 'Inquiry'} · ${timeAgo(a.seen_at)}</span></li>`).join('')}</ul>`
       : '<div class="empty">None right now. Inquiries that didn\'t book still count here.</div>'}
-    <div class="sub" style="margin:10px 0 4px"><b>Booked unusually early</b> <span class="sub">(${G.usualLead ? `usually ${G.usualLead.days} days ahead${G.usualLead.assumed ? ', assumed until there\'s more history' : ''}` : ''})</span></div>
+    <div class="sub" style="margin:10px 0 4px"><b>Booked unusually early</b>${G.usualLead ? ` <span class="sub">(usually ${G.usualLead.days} days ahead${G.usualLead.assumed ? ', assumed until there\'s more history' : ''})</span>` : ''}</div>
     ${G.pickup.length ? `<ul class="list">${G.pickup.map(b => `<li><span>${nightsLabel(b.arrival, addDaysISO(b.departure, -1))} ${tag(b.channel || 'Other')}</span><span class="sub">${b.lead} days ahead</span></li>`).join('')}</ul>`
       : '<div class="empty">Nothing unusual in the last 60 days.</div>'}</div>`;
 }
@@ -1039,13 +1158,14 @@ async function pricingView() {
       <details id="ptable" ${pr.open.table ? 'open' : ''}><summary class="sub">Show as a table</summary><div class="tscroll"><table class="pv"><tr><th>Night</th><th>Recommended</th><th>Beds24 now</th><th>Demand</th><th>Event</th></tr>${tableRows}</table></div></details></div>`}
     </div>
     <div class="stack" style="max-width:none">
-      ${sel ? `<div class="card"><h3>${new Date(sel.date + 'T00:00:00Z').toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric', timeZone: 'UTC' })}</h3>
+      ${sel ? `<div class="card" id="pnight"><h3>${new Date(sel.date + 'T00:00:00Z').toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric', timeZone: 'UTC' })}</h3>
         ${sel.demand ? `<div class="toolbar" style="margin:0 0 6px"><span class="sw lv-${sel.demand.level}"></span><b>${LEVEL_LABEL[sel.demand.level]} demand</b><span class="sub">${sel.demand.score}/100</span></div>
         <table class="pv">${sel.demand.parts.map(p => `<tr><td class="sub">${esc(p.label)}</td><td style="text-align:right" class="sub">${p.points > 0 && p !== sel.demand.parts[0] ? '+' : ''}${p.points}</td></tr>`).join('')}</table><hr>` : ''}
         <table class="pv">${sel.factors.map(f => `<tr><td>${esc(f.label)}</td><td style="text-align:right">${f.value != null ? money(f.value) : pctStr(f.pct)}</td></tr>`).join('')}
         ${sel.notes.map(n => `<tr><td colspan="2" class="sub">${esc(n)}</td></tr>`).join('')}
         <tr><td><b>Recommended</b></td><td style="text-align:right"><b>${money(sel.price)}</b></td></tr>
         <tr><td>In Beds24 now</td><td style="text-align:right">${sel.current != null ? money(sel.current) : '—'}</td></tr>
+        ${sel.lastYear ? `<tr><td>Same night a year earlier <span class="sub">(${fmtDate(sel.lastYear.on)}, ${sel.lastYear.kind === 'booked' ? 'paid' : 'listed'})</span></td><td style="text-align:right">${money(sel.lastYear.rate)}</td></tr>` : ''}
         <tr><td>Minimum stay</td><td style="text-align:right">${sel.minStay} night${sel.minStay === 1 ? '' : 's'}${sel.currentMinStay != null && sel.currentMinStay !== sel.minStay ? ` <span class="sub">(now ${sel.currentMinStay})</span>` : ''}</td></tr></table></div>` : ''}
       ${eventsPanel(P)}
     </div></div>
@@ -1054,6 +1174,7 @@ async function pricingView() {
     ${signalsPanel(P)}
     <div class="card"><h3>Booking pace</h3><table class="pv"><tr><th>Month</th><th>Now</th><th>Last year</th><th>Adjust</th></tr>${paceRows}</table>
       <div class="sub">Compares how full each month is today with how full it was a year ago today. Ahead of last year → prices up; behind → down.</div></div>
+    ${guardPanel(P)}
     ${P.pending ? `<div class="card"><h3>Apply to Beds24</h3><table class="pv">
       ${pendRow('Next 30 days', P.pending.d30, 30)}${pendRow('Next 90 days', P.pending.d90, 90)}${pendRow('Next 12 months', P.pending.d365, 365)}</table>
       <label class="sub"><input type="checkbox" id="pmin" checked> Also set minimum stays (events and gap nights)</label>
@@ -1068,7 +1189,7 @@ async function pricingView() {
   </div>
 
   <details class="card" id="psettings" style="margin-top:14px" ${pr.open.settings || P.needsBase ? 'open' : ''}><summary><b>Pricing rules</b></summary>
-    <form id="psform" class="stack" style="max-width:none;margin-top:10px">
+    <form id="psform" data-ctx="${P.room.id}" class="stack" style="max-width:none;margin-top:10px">
       <div class="toolbar" style="margin:0">
         <label class="sub">Base price ($)<br><input name="base" type="number" min="10" value="${S.base ?? ''}" required style="width:7em"></label>
         <label class="sub">Never below ($)<br><input name="min" type="number" min="10" value="${S.min ?? ''}" style="width:7em"></label>
@@ -1085,10 +1206,13 @@ async function pricingView() {
         <label class="sub">Gap nights: <input name="gapPct" type="number" max="0" value="${S.gapPct}" style="width:5em">%</label></div>
       <div class="toolbar" style="margin:0">
         <label class="sub"><input name="demand" type="checkbox" ${S.demand !== false ? 'checked' : ''}> Demand signals: +<input name="demandStepPct" type="number" min="0" max="25" value="${S.demandStepPct}" style="width:4em">% per inquiry or early booking nearby, up to <input name="demandMax" type="number" min="0" max="50" value="${S.demandMax}" style="width:4em">%</label></div>
+      <div class="toolbar" style="margin:0">
+        <label class="sub"><input name="lastYear" type="checkbox" ${S.lastYear ? 'checked' : ''}> Never start below the same night a year earlier; release <input name="lastYearDays" type="number" min="0" max="365" value="${S.lastYearDays}" style="width:5em"> days before it</label>
+        <label class="sub"><input name="guard" type="checkbox" ${S.guard ? 'checked' : ''}> Rate guard: price newly opened nights, looking <input name="guardHorizon" type="number" min="365" max="730" value="${S.guardHorizon}" style="width:5em"> days ahead</label></div>
       <div class="toolbar" style="margin:0"><span class="sub">Auto-pricing:</span>
         <label class="sub">next <input name="autoHorizon" type="number" min="7" max="365" value="${S.autoHorizon}" style="width:5em"> days</label>
         <label class="sub">only if off by $<input name="autoThreshold" type="number" min="0" value="${S.autoThreshold}" style="width:4em">+</label>
-        <label class="sub">max <input name="autoMaxChangePct" type="number" min="5" max="100" value="${S.autoMaxChangePct}" style="width:4em">% change per day</label></div>
+        <label class="sub">max <input name="autoMaxChangePct" type="number" min="5" max="100" value="${S.autoMaxChangePct}" style="width:5em">% change per day</label></div>
       <div class="toolbar" style="margin:0"><button class="primary">Save rules</button><button type="button" id="psuggest">Suggest from my history</button><span class="sub" id="psuggestout"></span></div>
     </form></details>
 
@@ -1116,13 +1240,20 @@ async function pricingView() {
       ...(n.demand ? [[`${LEVEL_LABEL[n.demand.level]} demand`, `(${n.demand.score}/100)`]] : []), ...(n.event ? [[n.event, '']] : [])]); };
     el.onpointerenter = show; el.onfocus = show; el.onpointerleave = hideTip; el.onblur = hideTip;
   });
-  view.querySelectorAll('[data-win]').forEach(b => b.onclick = () => { pr.win = +b.dataset.win; pricingView(); });
-  const go = m => { pr.month = m; pricingView(); };
+  view.querySelectorAll('[data-win]').forEach(b => b.onclick = () => { pr.win = +b.dataset.win; redraw(pricingView); });
+  const go = m => { pr.month = m; redraw(pricingView); };
   if ($('#pprev')) { $('#pprev').onclick = () => go(addMonths(pr.month, -1)); $('#pnext').onclick = () => go(addMonths(pr.month, 1)); $('#ptoday').onclick = () => go(today.slice(0, 8) + '01'); }
-  if ($('#proom')) $('#proom').onchange = e => { pr.room = +e.target.value; pr.selected = null; pr.ai = { busy: false, html: '' }; pricingView(); };
+  if ($('#proom')) $('#proom').onchange = e => {
+    if (!leaveOk($('#psform'))) { e.target.value = P.room.id; return; }
+    pr.room = +e.target.value; pr.selected = null; pr.ai = { busy: false, html: '' }; redraw(pricingView);
+  };
   view.querySelectorAll('[data-pdate]').forEach(el => {
     // The page redraws around the chosen night; after Enter the keyboard user's place is put back on it.
-    const pick = key => { hideTip(); const d = el.dataset.pdate; pr.selected = pr.selected === d ? null : d; pricingView().then(() => key && view.querySelector(`[data-pdate="${d}"]`)?.focus({ preventScroll: true })); };
+    // Where the page is one column (phones) the explanation is far below the calendar: bring it into view.
+    const pick = key => { hideTip(); const d = el.dataset.pdate; pr.selected = pr.selected === d ? null : d; redraw(pricingView).then(() => {
+      if (key) view.querySelector(`[data-pdate="${d}"]`)?.focus({ preventScroll: true });
+      if (matchMedia('(max-width: 900px)').matches) $('#pnight')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }); };
     el.onclick = () => pick(false); el.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(true); } };
   });
   $('#psettings').ontoggle = e => { pr.open.settings = e.target.open; };
@@ -1132,13 +1263,13 @@ async function pricingView() {
   if ($('#pscan')) $('#pscan').onclick = async () => {
     if (pr.scanning) return;
     pr.scanning = true; $('#pscan').disabled = true;   // before anything is awaited: a second tap must not start a second scan
-    pricingView();
+    redraw(pricingView);
     try {
       const r = await api('/pricing/scout', { method: 'POST' });
       banner(r.added ? `Found ${r.added} new event${r.added === 1 ? '' : 's'} to review.` : `No new events found (${r.found} checked).`, 'ok');
     } catch (err) { if (err.message !== 'login') banner(err.message, true); }
     pr.scanning = false;
-    if (location.hash === '#/pricing') pricingView();
+    if (location.hash === '#/pricing') redraw(pricingView);
   };
   view.querySelectorAll('[data-sadd]').forEach(b => b.onclick = () => {
     const box = b.closest('.sug');
@@ -1160,7 +1291,7 @@ async function pricingView() {
       html = `<p class="sub"><b>${esc(label)}</b>${aiCost(r)}</p>${md(r.text)}`;
     } catch (err) { html = err.message === 'login' ? '' : `<span class="bad">${esc(err.message)}</span>`; }
     pr.ai = { busy: false, html: pr.room === room ? html : '' };
-    if (location.hash === '#/pricing') pricingView();
+    if (location.hash === '#/pricing') redraw(pricingView, $('#paiform'));
   };
   if ($('#paireview')) $('#paireview').onclick = () => aiAsk({}, 'Review of the next 90 days');
   if ($('#painight')) $('#painight').onclick = () => aiAsk({ date: sel.date }, `About ${fmtDate(sel.date)}`);
@@ -1172,9 +1303,26 @@ async function pricingView() {
     try {
       const r = await api('/pricing/apply', { method: 'POST', body: { roomId: pr.room, days, includeMinStay: $('#pmin').checked } });
       banner(`Applied ${r.applied} night${r.applied === 1 ? '' : 's'} to Beds24.${r.warnings.length ? ' ' + r.warnings.join(' ') : ''}`, r.warnings.length ? '' : 'ok');
-      await pricingView();
+      await redraw(pricingView);
     } catch (err) { if (err.message !== 'login') banner(err.message, true); b.disabled = false; b.textContent = 'Apply'; }
   });
+  if ($('#gon')) $('#gon').onchange = e => {
+    if (!e.target.checked && !confirm('Turn the rate guard off? Nights that come into the booking window will keep whatever price Beds24 or the channel gives them.')) { e.target.checked = true; return; }
+    act(() => api('/pricing/settings', { method: 'POST', body: { roomId: pr.room, guard: e.target.checked } }));
+  };
+  if ($('#graise')) $('#graise').onclick = async e => {
+    const n = P.guard.review.length, b = e.target;
+    if (!confirm(`Raise ${n} night${n === 1 ? '' : 's'} in Beds24 to the price shown? Nothing is lowered, and booked nights are not touched.`)) return;
+    b.disabled = true; b.textContent = 'Raising…';
+    try {
+      const r = await api('/pricing/guard', { method: 'POST', body: { roomId: pr.room, action: 'raise' } });
+      banner(`Raised ${r.applied} night${r.applied === 1 ? '' : 's'} in Beds24.${r.warnings.length ? ' ' + r.warnings.join(' ') : ''}`, r.warnings.length ? '' : 'ok');
+      await redraw(pricingView);
+    } catch (err) { if (err.message !== 'login') banner(err.message, true); b.disabled = false; b.textContent = 'Try again'; }
+  };
+  if ($('#gdismiss')) $('#gdismiss').onclick = () => {
+    if (confirm('Leave these nights at their current prices? They won\'t be listed again unless their recommended price goes up.')) act(() => api('/pricing/guard', { method: 'POST', body: { roomId: pr.room, action: 'dismiss' } }));
+  };
   if ($('#pauto')) $('#pauto').onchange = e => {
     if (e.target.checked && !confirm('Turn on auto-pricing? Every day, the app will send recommended prices for unbooked nights to Beds24, within the limits under Pricing rules.')) { e.target.checked = false; return; }
     act(() => api('/pricing/settings', { method: 'POST', body: { roomId: pr.room, auto: e.target.checked } }));
@@ -1189,6 +1337,7 @@ async function pricingView() {
       lastMinutePct: v('lastMinutePct'), lastMinuteDays: v('lastMinuteDays'), farOutPct: v('farOutPct'), farOutDays: v('farOutDays'),
       pacing: f.pacing.checked, pacingMax: v('pacingMax'), gapPct: v('gapPct'),
       demand: f.demand.checked, demandStepPct: v('demandStepPct'), demandMax: v('demandMax'),
+      lastYear: f.lastYear.checked, lastYearDays: v('lastYearDays'), guard: f.guard.checked, guardHorizon: v('guardHorizon'),
       autoHorizon: v('autoHorizon'), autoThreshold: v('autoThreshold'), autoMaxChangePct: v('autoMaxChangePct') } }));
   };
   $('#psuggest').onclick = async () => {
@@ -1197,7 +1346,7 @@ async function pricingView() {
     if (!r.enough) { $('#psuggestout').textContent = `Not enough history yet (${r.nights} nights; 20 needed).`; return; }
     f.base.value = r.base;
     r.season.forEach((v, i) => { f['season' + i].value = v; }); r.dow.forEach((v, i) => { f['dow' + i].value = v; });
-    $('#psuggestout').textContent = `Filled in from ${r.nights} past nights (average ${money(r.adr)}/night). Review, then Save rules.`;
+    $('#psuggestout').textContent = `Filled in from ${r.nights} past nights (average ${money(r.adr)}/night${r.cleaningFee ? `, after taking your ${money(r.cleaningFee)} cleaning fee off each imported Guesty stay` : ''}). ${r.includesCleaning ? 'Imported Guesty totals include the cleaning fee, so these run high by about your cleaning fee divided by the nights in a typical stay: lower the base to match (or open the Listing page once, so the fee is known, and suggest again). ' : ''}Review, then Save rules.`;
   };
   const ef = $('#peform');
   ef.onsubmit = e => {
@@ -1248,6 +1397,9 @@ async function cleaningView() {
 
 // ---------- Automations: scheduled guest messages ----------
 const am = { editing: null, previewBooking: null };
+// An open editor with changes in it (the preview picker doesn't count) is only dropped after asking.
+const amDirty = () => [...view.querySelectorAll('form.amform')].some(f => dirty(f, ['pb']));
+const amLeaveOk = () => !amDirty() || confirm('Leave this automation without saving? The changes you typed will be lost.');
 const ANCHOR_LABELS = { booked: 'After a booking is made', cancelled: 'After a booking is cancelled', dates_changed: 'After a booking\'s dates change',
   arrival: 'Before / on / after check-in day', departure: 'Before / on / after checkout day' };
 const CHANNEL_LIST = ['Airbnb', 'Booking.com', 'VRBO', 'Direct', 'Other'];
@@ -1257,7 +1409,8 @@ async function automationsView() {
   const A = await api('/automations');
   if (!live()) return;
   const sendTag = st => ({ sent: '<span class="ok">✓ sent</span>', failed: '<span class="bad">✗ failed</span>', waiting: '<span class="warn">⏳ waiting</span>',
-    pending: '<span class="sub">pending</span>', skipped: '<span class="sub">skipped</span>', scheduled: '<span class="sub">scheduled</span>' })[st] || esc(st);
+    pending: '<span class="sub">pending</span>', skipped: '<span class="sub">skipped</span>', scheduled: '<span class="sub">scheduled</span>',
+    manual: '<span class="warn">✉ send by hand</span>', sent_manual: '<span class="ok">✓ sent by hand</span>' })[st] || esc(st);
   const vars = [...A.builtins, ...new Set(A.properties.flatMap(p => Object.keys(p.vars)))];
   const editor = a => {
     const timed = ['arrival', 'departure'].includes(a.anchor);
@@ -1283,7 +1436,7 @@ async function automationsView() {
     <div class="cols">
       <div class="card"><h3>Automations</h3>
         ${A.automations.map(a => `<div class="auto ${a.enabled ? 'on' : ''}">
-          <label class="switch"><input type="checkbox" data-toggle="${a.id}" ${a.enabled ? 'checked' : ''}><span></span></label>
+          <label class="switch"><input type="checkbox" data-toggle="${a.id}" aria-label="Send &quot;${esc(a.name)}&quot; automatically" ${a.enabled ? 'checked' : ''}><span></span></label>
           <div style="flex:1;min-width:0"><b>${esc(a.name)}</b><div class="sub">${esc(a.when)}${a.channels ? ' · ' + a.channels.join(', ') : ''}${a.min_nights ? ` · ${a.min_nights}+ nights` : ''}</div>
             ${am.editing === a.id ? editor(a) : `<div class="sub snip2">${esc(a.body.slice(0, 120))}${a.body.length > 120 ? '…' : ''}</div>`}</div>
           ${am.editing === a.id ? '' : `<div><a href="#" data-edit="${a.id}">edit</a> · <a href="#" data-del="${a.id}">delete</a></div>`}</div>`).join('')}
@@ -1291,12 +1444,12 @@ async function automationsView() {
       </div>
       <div class="stack" style="max-width:none">
         <div class="card" style="overflow-x:auto"><h3>Coming up (14 days)</h3>${A.upcoming.length ? `<table class="pv"><tr><th>When</th><th>Message</th><th>Guest</th><th></th></tr>${A.upcoming.map(u => `<tr>
-          <td>${new Date(u.when).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: A.tz })}</td><td>${esc(u.automation)}${u.missing.length ? `<div class="warn sub">needs {${u.missing.join('}, {')}}</div>` : ''}</td>
+          <td>${new Date(u.when).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: A.tz })}</td><td>${esc(u.automation)}${u.missing.length ? `<div class="warn sub">needs {${u.missing.join('}, {')}}</div>` : ''}${u.byHand ? '<div class="sub">direct booking: yours to email or text</div>' : ''}</td>
           <td>${esc(u.guest || 'Guest')}</td><td><a href="#" data-pv="${encodeURIComponent(u.preview)}">preview</a> · <a href="#" data-skip="${u.automationId}:${u.bookingId}">skip</a></td></tr>`).join('')}</table>`
           : '<div class="empty">Nothing scheduled. Switch on an automation to see what it will send.</div>'}</div>
         <div class="card" style="overflow-x:auto"><h3>Recently</h3>${A.history.length ? `<table class="pv"><tr><th>Time</th><th>Message</th><th>Guest</th><th>Status</th></tr>${A.history.slice(0, 25).map(h => `<tr>
           <td>${h.updated_at ? new Date(h.updated_at).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: A.tz }) : ''}</td><td>${esc(h.automation)}</td>
-          <td>${esc(h.guest_name || '')}</td><td>${sendTag(h.status)}${h.error ? `<div class="sub">${esc(h.error)}</div>` : ''}</td></tr>`).join('')}</table>` : '<div class="empty">No automated messages yet.</div>'}</div>
+          <td>${esc(h.guest_name || '')}</td><td>${sendTag(h.status)}${h.status === 'manual' ? ` <a href="#/inbox/${h.booking_id}">Open</a>` : h.error ? `<div class="sub">${esc(h.error)}</div>` : ''}</td></tr>`).join('')}</table>` : '<div class="empty">No automated messages yet.</div>'}</div>
         <div class="card"><h3>Property details</h3><div class="sub">Your own fill-ins for messages, e.g. <code>{wifi_password}</code>. Built in: ${A.builtins.map(b => `<code>{${b}}</code>`).join(' ')}</div>
           ${A.properties.map(p => `<form class="stack pvars" data-prop="${p.id}" style="max-width:none;margin-top:8px"><b>${esc(p.name)}</b>
             ${[...Object.entries(p.vars), ['', ''], ['', '']].map(([k, v]) => `<div class="toolbar" style="margin:0"><input name="k" value="${esc(k)}" placeholder="name, e.g. wifi_name" aria-label="Fill-in name" style="width:12em"><input name="v" value="${esc(v)}" placeholder="value" aria-label="Fill-in value" style="flex:1;min-width:120px"></div>`).join('')}
@@ -1308,12 +1461,12 @@ async function automationsView() {
     if (t.checked && !confirm(`Turn on "${a.name}"? It will send ${a.when} to every matching guest from now on.`)) { t.checked = false; return; }
     act(() => api('/automations/enable', { method: 'POST', body: { id: a.id, enabled: t.checked } }));
   });
-  view.querySelectorAll('[data-edit]').forEach(l => l.onclick = e => { e.preventDefault(); am.editing = +l.dataset.edit; automationsView(); });
+  view.querySelectorAll('[data-edit]').forEach(l => l.onclick = e => { e.preventDefault(); if (amLeaveOk()) { am.editing = +l.dataset.edit; automationsView(); } });
   view.querySelectorAll('[data-del]').forEach(l => l.onclick = e => {
     e.preventDefault(); const a = A.automations.find(x => x.id === +l.dataset.del);
     if (confirm(`Delete "${a.name}"?`)) act(() => api('/automations/delete', { method: 'POST', body: { id: a.id } }));
   });
-  if ($('#anew')) $('#anew').onclick = () => { am.editing = 'new'; automationsView(); };
+  if ($('#anew')) $('#anew').onclick = () => { if (amLeaveOk()) { am.editing = 'new'; automationsView(); } };
   view.querySelectorAll('[data-skip]').forEach(l => l.onclick = e => {
     e.preventDefault(); const [automationId, bookingId] = l.dataset.skip.split(':').map(Number);
     if (confirm('Skip this message for this guest?')) act(() => api('/automations/skip', { method: 'POST', body: { automationId, bookingId } }));
@@ -1322,13 +1475,15 @@ async function automationsView() {
   view.querySelectorAll('form.amform').forEach(f => {
     const sync = () => { const timed = ['arrival', 'departure'].includes(f.anchor.value); f.querySelector('.timed').hidden = !timed; f.querySelector('.event').hidden = timed; };
     f.anchor.onchange = sync;
-    // Insert fill-ins where the cursor last was (clicking a chip takes focus away from the message box).
-    let pos = f.body.value.length;
+    // Insert fill-ins where the cursor last was (clicking a chip takes focus away from the message box). Until the
+    // cursor has been placed in this drawing of the form, that is the end of the text as it is now (a redraw puts
+    // typed text back, so a position worked out when the form was drawn would be stale).
+    let pos = null;
     const remember = () => { pos = f.body.selectionStart; };
     f.body.onkeyup = remember; f.body.onclick = remember; f.body.onblur = remember;
     f.querySelectorAll('[data-var]').forEach(b => b.onclick = () => {
-      const t = f.body, v = `{${b.dataset.var}}`;
-      t.setRangeText(v, pos, pos, 'end'); pos += v.length; t.focus();
+      const t = f.body, v = `{${b.dataset.var}}`, at = Math.min(pos ?? t.value.length, t.value.length);
+      t.setRangeText(v, at, at, 'end'); pos = at + v.length; t.focus();
     });
     f.querySelector('[data-cancel]').onclick = () => { am.editing = null; automationsView(); };
     const preview = async () => {
@@ -1364,7 +1519,8 @@ async function automationsView() {
 const ls = { property: null, edited: null };
 const fieldInput = (f, val, name) => {
   const v = val ?? '';
-  if (f.type === 'select') return `<select name="${name}"><option value=""></option>${f.options.map(o => `<option ${o === v ? 'selected' : ''}>${o}</option>`).join('')}</select>`;
+  // A value Beds24 holds that isn't one of the choices is offered too, so it shows (and is sent back) as it is.
+  if (f.type === 'select') return `<select name="${name}"><option value=""></option>${(v === '' || f.options.includes(String(v)) ? f.options : [String(v), ...f.options]).map(o => `<option ${o === String(v) ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`;
   if (f.type === 'textarea') return `<textarea name="${name}" rows="${f.max > 5000 ? 8 : 4}" maxlength="${f.max}" data-count="${f.max}" data-ai="${f.key}">${esc(v)}</textarea>`;
   if (f.type === 'int' || f.type === 'money') return `<input name="${name}" type="number" step="${f.type === 'money' ? '0.01' : '1'}" min="${f.min}" max="${f.max}" value="${esc(v)}" style="width:9em">`;
   return `<input name="${name}" value="${esc(v)}" maxlength="${f.max || 200}" data-count="${f.max || 200}" ${f.key === 'headline' || f.key === 'contentHeadline' ? `data-ai="${f.key}"` : ''}>`;
@@ -1381,7 +1537,7 @@ async function listingView() {
   const x = L.listing, F = L.fields;
   view.innerHTML = `${L.canWrite === false ? '<div class="notice">Your Beds24 invite code can read but not change listing content. Create one with write access to <b>Properties</b> and paste it in Settings.</div>' : ''}
     <div class="notice" style="background:var(--bg);color:var(--ink);border:1px solid var(--line)">This edits your listing content in Beds24. Whether a change reaches Airbnb, VRBO or Booking.com depends on each channel's content settings in Beds24 (Booking.com content is usually managed in its own extranet). Photos and amenities are managed in Beds24.</div>
-    <form id="lform">
+    <form id="lform" data-ctx="${x.id}">
       <div class="card stack" style="max-width:none"><div class="toolbar" style="margin:0">
         ${L.properties.length > 1 ? `<select id="lprop" aria-label="Property">${L.properties.map(p => `<option value="${p.id}" ${p.id === x.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select>` : `<h3 style="margin:0">${esc(x.property.name)}</h3>`}
         <span class="sub" style="margin-left:auto">Changes are previewed before anything is sent.</span></div>
@@ -1403,7 +1559,7 @@ async function listingView() {
     c.classList.toggle('warn', el.dataset.ai === 'headline' && n > 50);
   });
   form.oninput = counters; counters();
-  if ($('#lprop')) $('#lprop').onchange = e => { ls.property = +e.target.value; listingView(); };
+  if ($('#lprop')) $('#lprop').onchange = e => { if (!leaveOk(form)) { e.target.value = x.id; return; } ls.property = +e.target.value; listingView(); };
   const collect = () => {
     const val = n => form.elements[n]?.value;
     return { lang: x.lang,
@@ -1531,7 +1687,7 @@ async function analyticsView() {
       <form id="anform" class="toolbar" style="margin:8px 0 0"><input name="q" placeholder="Ask anything about your bookings, revenue or pace" style="flex:1;min-width:0" autocomplete="off" ${an.busy ? 'disabled' : ''}>
         <button class="primary" ${an.busy ? 'disabled' : ''}>Ask</button>${an.history.length ? '<button type="button" id="anclear">Clear</button>' : ''}</form>`
       : aiSetup('Ask questions in plain English (e.g. "How did October compare with last year?") and get answers from your own booking data.')}</div>
-    <div class="grid">${head(H.ytd)}${head(H.trailing12)}${head(H.next90, ' (same dates)')}</div>
+    <div class="grid">${head(H.ytd)}${head(H.trailing12)}${head(H.next90, ' (on the books at this point)')}</div>
     <div class="card"><div class="toolbar"><h3 style="margin:0">By month</h3>
       <select id="anmetric" aria-label="Measure">${[['revenue', 'Revenue'], ['occupancy', 'Occupancy'], ['adr', 'ADR']].map(([v, l]) => `<option value="${v}" ${an.metric === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
       <span class="legend" style="margin:0"><span><span class="sw cy"></span>This year</span><span><span class="sw ly"></span>Same month last year</span><span class="sub">faded = on the books so far</span></span></div>
@@ -1567,8 +1723,8 @@ async function analyticsView() {
     </div>
     <div class="sub" style="margin-top:10px">Revenue is each booking's total spread over its nights, as on the Dashboard. Data: ${sources || 'none yet'}.</div>`;
 
-  $('#anmetric').onchange = e => { an.metric = e.target.value; analyticsView(); };
-  $('#anrange').onchange = e => { an.range = e.target.value; analyticsView(); };
+  $('#anmetric').onchange = e => { an.metric = e.target.value; redraw(analyticsView); };
+  $('#anrange').onchange = e => { an.range = e.target.value; redraw(analyticsView); };
   if (!status.ai) return;
   const log = $('#anlog');
   const renderLog = (pending) => {
@@ -1707,28 +1863,28 @@ async function homeView() {
     <div class="card" style="margin-top:14px"><h3>Recent automatic changes</h3>${H.actions.length ? `<ul class="list">${H.actions.map(a => `<li><span>${a.ok ? '<span class="ok">✓</span>' : '<span class="bad">✗</span>'} ${esc(a.name)}: ${esc(a.detail)}</span><span class="sub">${new Date(a.at).toLocaleString()}</span></li>`).join('')}</ul>` : '<div class="empty">None yet</div>'}
       <hr><button id="hadisc">Disconnect Home Assistant</button></div>`;
 
-  const save = async (body, msg) => {
-    try { await api('/home/settings', { method: 'POST', body }); await homeView(); banner(msg, 'ok'); }
+  const save = async (f, body, msg) => {
+    try { await api('/home/settings', { method: 'POST', body }); await redraw(homeView, f); banner(msg, 'ok'); }
     catch (err) { if (err.message !== 'login') banner(err.message, true); }
   };
   const vals = (f, names) => Object.fromEntries(names.map(n => [n, f.elements[n].value]));
   view.querySelectorAll('.hclimate').forEach(f => {
-    f.onsubmit = e => { e.preventDefault(); save({ climate: { propertyId: +f.dataset.pid, enabled: f.enabled.checked, thermostats: [...f.querySelectorAll('[name=thermostats]:checked')].map(x => x.value),
+    f.onsubmit = e => { e.preventDefault(); save(f, { climate: { propertyId: +f.dataset.pid, enabled: f.enabled.checked, thermostats: [...f.querySelectorAll('[name=thermostats]:checked')].map(x => x.value),
       ...vals(f, ['occupiedHeat', 'occupiedCool', 'vacantHeat', 'vacantCool', 'preconditionHours', 'setbackMinutes', 'freezeFloor', 'offMode']) } }, 'Thermostat schedule saved.'); };
     const ap = f.querySelector('.happly');
     if (ap) ap.onclick = async () => {
       ap.disabled = true;
-      try { const r = await api('/home/climate/apply', { method: 'POST', body: { propertyId: +f.dataset.pid } }); await homeView(); banner(r.applied.length ? r.applied.map(x => x.detail).join('; ') : 'Nothing changed (see Recent automatic changes).', 'ok'); }
+      try { const r = await api('/home/climate/apply', { method: 'POST', body: { propertyId: +f.dataset.pid } }); await redraw(homeView); banner(r.applied.length ? r.applied.map(x => x.detail).join('; ') : 'Nothing changed (see Recent automatic changes).', 'ok'); }
       catch (err) { if (err.message !== 'login') banner(err.message, true); ap.disabled = false; }
     };
   });
   view.querySelectorAll('.hlock').forEach(f => f.onsubmit = e => { e.preventDefault();
-    save({ checkoutLock: { propertyId: +f.dataset.pid, enabled: f.enabled.checked, locks: [...f.querySelectorAll('[name=locks]:checked')].map(x => x.value), minutes: f.minutes.value } }, 'Checkout locking saved.'); });
+    save(f, { checkoutLock: { propertyId: +f.dataset.pid, enabled: f.enabled.checked, locks: [...f.querySelectorAll('[name=locks]:checked')].map(x => x.value), minutes: f.minutes.value } }, 'Checkout locking saved.'); });
   $('#halerts').onsubmit = e => { e.preventDefault();
-    save({ alerts: vals(e.target, ['freezeBelow', 'hotAbove', 'humidityAbove', 'pm25Above', 'co2Above', 'aqiAbove', 'vocAbove', 'coAbove', 'batteryBelow', 'offlineMinutes', 'unlockedMinutes']) }, 'Alert thresholds saved.'); };
-  $('#harefresh').onclick = async () => { try { await api('/home/refresh', { method: 'POST' }); await homeView(); } catch (err) { if (err.message !== 'login') banner(err.message, true); } };
+    save(e.target, { alerts: vals(e.target, ['freezeBelow', 'hotAbove', 'humidityAbove', 'pm25Above', 'co2Above', 'aqiAbove', 'vocAbove', 'coAbove', 'batteryBelow', 'offlineMinutes', 'unlockedMinutes']) }, 'Alert thresholds saved.'); };
+  $('#harefresh').onclick = async () => { try { await api('/home/refresh', { method: 'POST' }); await redraw(homeView); } catch (err) { if (err.message !== 'login') banner(err.message, true); } };
   $('#hadisc').onclick = () => confirm('Disconnect Home Assistant? Thermostat and lock automations switch off; stay records are kept.') && act(() => api('/home/disconnect', { method: 'POST' }));
-  $('#hadev').onclick = () => { hs.devices = !hs.devices; homeView(); };
+  $('#hadev').onclick = () => { hs.devices = !hs.devices; redraw(homeView); };
   view.querySelectorAll('[data-stay]').forEach(b => b.onclick = async () => {
     hs.stay = +b.dataset.stay;
     let r;
@@ -1761,7 +1917,7 @@ async function renderDevices() {
       if (!tr.querySelector('[name=follow]').checked) continue;
       entities[tr.dataset.id] = { role: tr.querySelector('[name=role]').value, propertyId: tr.querySelector('[name=pid]')?.value ?? D.properties[0]?.id ?? null };
     }
-    try { await api('/home/devices', { method: 'POST', body: { entities } }); hs.devices = false; await homeView(); banner(`Following ${Object.keys(entities).length} devices.`, 'ok'); }
+    try { await api('/home/devices', { method: 'POST', body: { entities } }); hs.devices = false; await redraw(homeView, e.target); banner(`Following ${Object.keys(entities).length} devices.`, 'ok'); }
     catch (err) { if (err.message !== 'login') banner(err.message, true); }
   };
 }
@@ -1794,8 +1950,10 @@ async function siteView() {
       <span style="margin-left:auto"></span><a href="${esc(S.url)}" target="_blank" rel="noopener"><button type="button">Open ${s.enabled ? 'site' : 'preview'} ↗</button></a></div>
       <div>${s.enabled ? `✅ Live at <a href="${esc(S.url)}" target="_blank" rel="noopener">${esc(S.url)}</a>${s.domain ? ` and <a href="https://${esc(s.domain)}" target="_blank" rel="noopener">${esc(s.domain)}</a>` : ''}` : 'Off: only you can see the preview while signed in.'}</div>
       <div class="sub">${S.openNights} nights open for booking in the next 90 days. Availability and nightly prices come from Beds24 (set them on the Rates and Pricing pages). Guests pick dates here, then finish and pay on your Beds24 booking page.</div>
-      ${!s.listingCached ? '<div class="sub warn">Open the Listing page once to fill this page from your Beds24 listing text.</div>' : ''}</div>
-    <form id="sform">
+      ${s.preset ? `<div class="sub">The text and photos started from your built-in listing, <b>${esc(s.preset)}</b>. Edit anything below; blank the title or description to get the built-in wording back.</div>`
+        : !s.listingCached ? '<div class="sub warn">Open the Listing page once to fill this page from your Beds24 listing text.</div>' : ''}
+      ${S.builtIn ? `<div><button type="button" id="spreset">${s.preset ? 'Reload' : 'Load'} the built-in listing: ${esc(S.builtIn)}</button></div>` : ''}</div>
+    <form id="sform" data-ctx="${s.propertyId}">
       <div class="cols">
         <div class="card stack" style="max-width:none"><h3>Setup</h3>
           <label><input type="checkbox" name="enabled" ${s.enabled ? 'checked' : ''}> <b>Site is live</b></label>
@@ -1803,13 +1961,22 @@ async function siteView() {
           ${field('bookingUrl', 'Beds24 booking page link', { hint: 'In Beds24: Settings → Booking Engine. Connect Stripe under Settings → Payments → Payment Gateways so guests pay when they book; a security deposit can be held on their card with a payment rule that doesn\'t capture.' })}
           ${field('domain', 'Your own domain (optional)', { ph: 'book.example.com', hint: 'Add it as a custom domain on the Railway service and point its CNAME record at Railway; the site then opens at that domain.' })}
           <div class="toolbar" style="margin:0">${field('maxGuests', 'Max guests', { type: 'number', w: '6em' })}${field('cleaningFee', 'Cleaning fee for estimates ($)', { type: 'number', w: '8em' })}</div>
+          <div class="toolbar" style="margin:0">${field('bedrooms', 'Bedrooms', { type: 'number', w: '6em' })}${field('beds', 'Beds', { type: 'number', w: '6em' })}${field('bathrooms', 'Bathrooms', { type: 'number', w: '6em' })}</div>
           ${field('contactEmail', 'Contact email (optional)', { type: 'email' })}${field('contactPhone', 'Contact phone (optional)')}
         </div>
         <div class="card stack" style="max-width:none"><h3>Page text</h3>
           ${field('title', 'Title')}${field('perk', 'Why book direct', { ph: 'Book direct and save 10% compared with Airbnb.' })}
           ${field('intro', 'Description', { area: true, rows: 7 })}${field('highlights', 'Highlights (one per line)', { area: true, rows: 5 })}
-          ${s.listingCached ? '<div><button type="button" id="sfill">Refill from Beds24 listing text</button></div>' : ''}
+          ${s.listingCached && !s.preset ? '<div><button type="button" id="sfill">Refill from Beds24 listing text</button></div>' : ''}
         </div>
+      </div>
+      <div class="cols" style="margin-top:14px">
+        <div class="card stack" style="max-width:none"><h3>The home</h3>
+          ${field('space', 'The space', { area: true, rows: 10, hint: 'Leave a blank line between paragraphs. A short line on its own (like "Main floor") becomes a heading.' })}
+          ${field('sleeping', 'Where guests sleep (one room per line)', { area: true, rows: 4, hint: 'Like: Main bedroom: 1 queen bed' })}</div>
+        <div class="card stack" style="max-width:none"><h3>Amenities and things to know</h3>
+          ${field('amenities', 'Amenities (one group per line)', { area: true, rows: 8, hint: 'Like: Kitchen: Dishwasher, Coffee maker, Microwave' })}
+          ${field('goodToKnow', 'Good to know (one per line)', { area: true, rows: 6, hint: 'Honest notes that set expectations: stairs, quirks, what is not included.' })}</div>
       </div>
       <div class="cols" style="margin-top:14px">
         <div class="card stack" style="max-width:none"><h3>Rules and policies</h3>${field('houseRules', 'House rules', { area: true })}${field('neighbourhood', 'The neighbourhood', { area: true })}${field('cancellation', 'Cancellation policy', { area: true })}</div>
@@ -1818,38 +1985,53 @@ async function siteView() {
       </div>
       <div class="card" style="margin-top:14px;position:sticky;bottom:0;z-index:3"><button class="primary">Save</button> <span class="sub">Changes show on the site straight away.</span></div>
     </form>
-    <div class="card stack" style="max-width:none;margin-top:14px"><h3>Photos</h3>
+    <div class="card stack" style="max-width:none;margin-top:14px"><form id="sphotos" data-ctx="${s.propertyId}"><h3>Photos</h3>
       <div class="toolbar" style="margin:0"><label class="sub">Add photos <input type="file" id="sfiles" accept="image/*" multiple></label>
         ${S.connected ? '<button type="button" id="simport">Import from Beds24</button>' : ''}<span class="sub" id="sup"></span></div>
-      <div class="sub">The first photo is the big one. Photos are resized to 2000 px before upload.</div>
+      <div class="sub">The first photo is the big one and the next four sit beside it. Photos are resized to 2000 px before upload.</div>
       <div class="photos">${S.photos.map((p, i) => `<div class="ph" data-id="${p.id}"><img src="${base}/photo/${p.id}" alt="" loading="lazy">
-        <input value="${esc(p.caption || '')}" placeholder="Caption" data-cap="${p.id}"><div class="toolbar" style="margin:4px 0 0">
+        <input name="cap${p.id}" value="${esc(p.caption || '')}" placeholder="Caption" aria-label="Caption" data-cap="${p.id}"><div class="toolbar" style="margin:4px 0 0">
         <button type="button" data-mv="-1" ${i ? '' : 'disabled'}>←</button><button type="button" data-mv="1" ${i < S.photos.length - 1 ? '' : 'disabled'}>→</button><button type="button" data-del>Delete</button></div></div>`).join('') || '<div class="empty">No photos yet.</div>'}</div>
       ${S.photos.length ? '<div><button type="button" id="scaps">Save captions</button></div>' : ''}
-    </div>`;
+    </form></div>`;
 
-  if ($('#sprop')) $('#sprop').onchange = e => { st.property = +e.target.value; siteView(); };
+  if ($('#sprop')) $('#sprop').onchange = e => { if (!leaveOk($('#sform'), $('#sphotos'))) { e.target.value = s.propertyId; return; } st.property = +e.target.value; siteView(); };
   const form = $('#sform');
   form.onsubmit = async e => {
     e.preventDefault();
     const body = { propertyId: s.propertyId, enabled: form.enabled.checked };
-    for (const k of ['slug', 'bookingUrl', 'domain', 'maxGuests', 'cleaningFee', 'contactEmail', 'contactPhone', 'title', 'perk', 'intro', 'highlights', 'houseRules', 'neighbourhood', 'cancellation', 'agreement']) body[k] = form.elements[k].value;
-    try { await api('/site', { method: 'POST', body }); await siteView(); banner(body.enabled ? 'Saved. The site is live.' : 'Saved.', 'ok'); }
+    for (const k of ['slug', 'bookingUrl', 'domain', 'maxGuests', 'cleaningFee', 'bedrooms', 'beds', 'bathrooms', 'contactEmail', 'contactPhone', 'title', 'perk', 'intro', 'highlights', 'space', 'sleeping', 'amenities', 'goodToKnow', 'houseRules', 'neighbourhood', 'cancellation', 'agreement']) body[k] = form.elements[k].value;
+    try { await api('/site', { method: 'POST', body }); await redraw(siteView, form); banner(body.enabled ? 'Saved. The site is live.' : 'Saved.', 'ok'); }
     catch (err) { if (err.message !== 'login') banner(err.message, true); }
   };
   if ($('#sfill')) $('#sfill').onclick = async () => {
     if (!confirm('Replace the title, description, house rules, neighbourhood and cancellation text with your Beds24 listing text?')) return;
-    try { await api('/site', { method: 'POST', body: { propertyId: s.propertyId, title: '', intro: '', houseRules: '', neighbourhood: '', cancellation: '' } }); await siteView(); banner('Refilled from your listing.', 'ok'); }
+    try {
+      const refilled = ['title', 'intro', 'houseRules', 'neighbourhood', 'cancellation'];
+      await api('/site', { method: 'POST', body: { propertyId: s.propertyId, reset: refilled } });
+      for (const k of refilled) form.elements[k].value = form.elements[k].defaultValue;   // replaced by the listing text; anything else typed stays
+      await redraw(siteView); banner('Refilled from your listing.', 'ok');
+    }
     catch (err) { if (err.message !== 'login') banner(err.message, true); }
   };
+  if ($('#spreset')) $('#spreset').onclick = async () => {
+    if (!confirm(`Use the built-in listing for this page? Its wording replaces the title, description, highlights, the home, amenities, house rules and neighbourhood text here, and any of its photos that are missing are added. Your booking link, domain, fees, contact details and rental agreement stay as they are.`)) return;
+    $('#spreset').disabled = true;
+    try { const r = await api('/site/preset', { method: 'POST', body: { propertyId: s.propertyId } }); await siteView(); banner(`Loaded the built-in listing${r.photos ? ` and added ${r.photos} photos` : ''}.`, 'ok'); }
+    catch (err) { if (err.message !== 'login') banner(err.message, true); if ($('#spreset')) $('#spreset').disabled = false; }
+  };
   const photosNow = () => [...view.querySelectorAll('.ph')].map(el => +el.dataset.id);
-  const update = async body => { try { await api('/site/photos/update', { method: 'POST', body: { propertyId: s.propertyId, ...body } }); await siteView(); } catch (err) { if (err.message !== 'login') banner(err.message, true); } };
+  // Photos sit in their own form, so captions typed and not yet saved survive a move, an upload and the main Save.
+  const pform = $('#sphotos');
+  const update = async (body, saved) => { try { await api('/site/photos/update', { method: 'POST', body: { propertyId: s.propertyId, ...body } }); await redraw(siteView, saved); } catch (err) { if (err.message !== 'login') banner(err.message, true); } };
+  const saveCaptions = () => update({ captions: Object.fromEntries([...view.querySelectorAll('[data-cap]')].map(i => [i.dataset.cap, i.value])) }, pform);
+  pform.onsubmit = e => { e.preventDefault(); if ($('#scaps')) saveCaptions(); };   // Enter in a caption
   view.querySelectorAll('.ph').forEach(el => {
     const id = +el.dataset.id;
     el.querySelectorAll('[data-mv]').forEach(b => b.onclick = () => { const ids = photosNow(), i = ids.indexOf(id), j = i + +b.dataset.mv; [ids[i], ids[j]] = [ids[j], ids[i]]; update({ order: ids }); });
     el.querySelector('[data-del]').onclick = () => confirm('Delete this photo?') && update({ remove: [id] });
   });
-  if ($('#scaps')) $('#scaps').onclick = () => update({ captions: Object.fromEntries([...view.querySelectorAll('[data-cap]')].map(i => [i.dataset.cap, i.value])) });
+  if ($('#scaps')) $('#scaps').onclick = saveCaptions;
   $('#sfiles').onchange = async e => {
     const files = [...e.target.files];
     let done = 0;
@@ -1858,12 +2040,12 @@ async function siteView() {
       try { await api('/site/photos', { method: 'POST', body: { propertyId: s.propertyId, dataUrl: await shrinkImage(f) } }); done++; }
       catch (err) { if (err.message !== 'login') banner(`${f.name}: ${err.message}`, true); }
     }
-    await siteView();
+    await redraw(siteView);
     if (done) banner(`Added ${done} photo${done === 1 ? '' : 's'}.`, 'ok');
   };
   if ($('#simport')) $('#simport').onclick = async () => {
     $('#simport').disabled = true;
-    try { const r = await api('/site/photos/import', { method: 'POST', body: { propertyId: s.propertyId } }); await siteView(); banner(r.found ? `Found ${r.found} photos in Beds24, added ${r.added}.` : 'Beds24 didn\'t return any photos for this property. Upload them here instead.', r.found ? 'ok' : ''); }
+    try { const r = await api('/site/photos/import', { method: 'POST', body: { propertyId: s.propertyId } }); await redraw(siteView); banner(r.found ? `Found ${r.found} photos in Beds24, added ${r.added}.` : 'Beds24 didn\'t return any photos for this property. Upload them here instead.', r.found ? 'ok' : ''); }
     catch (err) { if (err.message !== 'login') banner(err.message, true); $('#simport').disabled = false; }
   };
 }
@@ -1889,7 +2071,7 @@ async function guideView() {
       <span style="margin-left:auto"></span>${first ? `<a href="${esc(first.url)}" target="_blank" rel="noopener"><button type="button">Preview (${esc(first.guest_name || 'next guest')}) ↗</button></a>` : ''}</div>
       <div class="sub">Each booking gets its own private link. Send it with the <code>{guidebook_link}</code> fill-in in an automated message (e.g. check-in instructions) or a saved reply.
         The door code and address only appear from ${g.codeDaysBefore} day${g.codeDaysBefore === 1 ? '' : 's'} before check-in until checkout.</div></div>
-    <form id="gform">
+    <form id="gform" data-ctx="${g.propertyId}">
       <div class="cols">
         <div class="card stack" style="max-width:none"><h3>Arriving</h3>${area('welcome', 'Welcome message')}${area('arrival', 'Check-in steps', 5, 'Which door, where the keypad is, anything tricky. The door code and address are added automatically.')}
           ${area('parking', 'Parking', 2)}<div class="toolbar" style="margin:0">${input('wifiName', 'Wi-Fi network', '12em')}${input('wifiPassword', 'Wi-Fi password', '12em')}</div></div>
@@ -1915,7 +2097,7 @@ async function guideView() {
       ${G.stays.length && !first ? '<div class="sub warn">Links appear once the app knows its own address: open the app once from its Railway address.</div>' : ''}
       <hr><button type="button" id="gregen">Make new links for everyone</button> <span class="sub">Old links stop working (use this if one was shared by mistake).</span></div>`;
 
-  if ($('#gprop')) $('#gprop').onchange = e => { gb.property = +e.target.value; guideView(); };
+  if ($('#gprop')) $('#gprop').onchange = e => { if (!leaveOk($('#gform'))) { e.target.value = g.propertyId; return; } gb.property = +e.target.value; guideView(); };
   const wireRemove = () => view.querySelectorAll('.rep .rm').forEach(b => b.onclick = () => b.closest('.rep').remove());
   wireRemove();
   $('#gaddsec').onclick = () => { $('#gsecs').insertAdjacentHTML('beforeend', secRow({ title: '', body: '' })); wireRemove(); };
@@ -1938,7 +2120,10 @@ const money2 = n => (n < 0 ? '−$' : '$') + Math.abs(n).toLocaleString('en-US',
 const smoney = n => (n < 0 ? '−' : '') + money(Math.abs(n));
 const moneyCell = n => Math.round(n) ? smoney(n) : '<span class="sub">–</span>';
 function downloadCsv(name, rows) {
-  const csv = rows.map(r => r.map(v => { const s = String(v ?? ''); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; }).join(',')).join('\n');
+  // Text a spreadsheet would run as a formula (a vendor called "=HYPERLINK(...)") gets a leading apostrophe; numbers
+  // are left alone so a negative amount still sums.
+  const cell = v => { const s = typeof v === 'string' && /^[=+\-@\t\r]/.test(v) ? "'" + v : String(v ?? ''); return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+  const csv = rows.map(r => r.map(cell).join(',')).join('\n');
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = name; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
@@ -1980,7 +2165,7 @@ async function moneyView() {
   } else if (mn.tab === 'expenses') {
     const e = mn.edit || { date: M.today, category: 'Supplies', amount: '', vendor: '', description: '', repeat: null, until: '', property_id: null };
     const total = M.expenses.reduce((a, x) => a + (x.repeat ? 0 : x.amount), 0);
-    body = `<form class="card stack" id="mexp" style="max-width:none"><h3>${mn.edit ? 'Edit expense' : 'Add an expense'}</h3>
+    body = `<form class="card stack" id="mexp" data-ctx="${mn.edit?.id ?? ''}" style="max-width:none"><h3>${mn.edit ? 'Edit expense' : 'Add an expense'}</h3>
       <div class="toolbar" style="margin:0"><label class="sub">Date<br><input type="date" name="date" value="${esc(e.date)}" required></label>
         <label class="sub">Category<br><select name="category">${M.categories.map(c => `<option ${c === e.category ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></label>
         <label class="sub">Amount ($)<br><input type="number" name="amount" min="0.01" step="0.01" value="${e.amount}" required style="width:8em"></label>
@@ -1989,7 +2174,8 @@ async function moneyView() {
         <label class="sub" style="flex:2">Note<br><input name="description" value="${esc(e.description)}" style="width:100%"></label></div>
       <div class="toolbar" style="margin:0"><label class="sub"><input type="checkbox" name="repeat" ${e.repeat ? 'checked' : ''}> Repeats monthly</label>
         <label class="sub">until (optional) <input type="date" name="until" value="${esc(e.until || '')}"></label>
-        <label class="sub">Receipt (photo or PDF) <input type="file" name="receipt" accept="image/*,application/pdf"></label></div>
+        <label class="sub">Receipt (photo or PDF) <input type="file" name="receipt" accept="image/*,application/pdf"></label>
+        ${e.has_receipt ? '<label class="sub"><input type="checkbox" name="removeReceipt"> Remove the attached receipt</label>' : ''}</div>
       <div class="toolbar" style="margin:0"><button class="primary">${mn.edit ? 'Save changes' : 'Add expense'}</button>${mn.edit ? '<button type="button" id="mcancel">Cancel</button>' : ''}</div></form>
       <div class="card" style="margin-top:14px"><div class="toolbar"><h3 style="margin:0">${M.year} expenses</h3><span class="sub">${money2(total)} one-off${M.expenses.some(x => x.repeat) ? ' plus monthly items' : ''}</span>
         <span style="margin-left:auto"></span><button type="button" id="mexpcsv">Download CSV</button></div>
@@ -2002,12 +2188,12 @@ async function moneyView() {
     const waiting = M.payouts.filter(p => p.status === 'waiting'), short = M.payouts.filter(p => p.status === 'short');
     body = `<div class="grid">${kpi('Not yet marked received', waiting.length, `${money(waiting.reduce((a, p) => a + p.expected, 0))} expected`)}${kpi('Paid short', short.length, short.length ? `${money2(short.reduce((a, p) => a + p.diff, 0))} in total` : 'None')}</div>
       <div class="card"><h3>Stays that checked out in the last 90 days</h3><div class="sub" style="margin-bottom:8px">Enter what actually reached your bank for each stay to catch missing or short payouts. Expected = booking total minus the channel's commission (where Beds24 reports it).</div>
-      ${M.payouts.length ? `<div class="tscroll"><table class="pv"><tr><th>Guest</th><th>Checkout</th><th>Booked</th><th>Fees</th><th>Expected</th><th>Received</th><th></th></tr>
+      ${M.payouts.length ? `<form id="mpay" class="tscroll"><table class="pv"><tr><th>Guest</th><th>Checkout</th><th>Booked</th><th>Fees</th><th>Expected</th><th>Received</th><th></th></tr>
         ${M.payouts.map(p => `<tr data-id="${p.id}"><td>${esc(p.guest || 'Guest')} ${tag(p.channel)}</td><td>${fmtDate(p.departure)}</td><td>${money2(p.gross)}</td>
           <td>${p.feesKnown ? money2(p.fees) : '<span class="sub">not reported</span>'}</td><td><b>${money2(p.expected)}</b></td>
-          <td><input type="number" step="0.01" min="0" value="${p.received ?? ''}" style="width:7.5em" placeholder="amount"> <input type="date" value="${esc(p.receivedOn || '')}"></td>
+          <td><input name="amt${p.id}" type="number" step="0.01" min="0" value="${p.received ?? ''}" style="width:7.5em" placeholder="amount" aria-label="Amount received"> <input name="on${p.id}" type="date" value="${esc(p.receivedOn || '')}" aria-label="Date received"></td>
           <td>${{ ok: '<span class="chip set">matches</span>', short: `<span class="chip error">short ${money2(-p.diff)}</span>`, over: `<span class="chip set">+${money2(p.diff)}</span>`, waiting: '<span class="chip">waiting</span>' }[p.status]}
-            <button type="button" class="msavep">Save</button></td></tr>`).join('')}</table></div>` : '<div class="empty">No checkouts in the last 90 days.</div>'}</div>`;
+            <button type="button" class="msavep">Save</button></td></tr>`).join('')}</table></form>` : '<div class="empty">No checkouts in the last 90 days.</div>'}</div>`;
   } else {
     const S = T.settings;
     body = `<form class="card stack" id="mtax" style="max-width:none"><h3>Who collects lodging tax</h3>
@@ -2028,12 +2214,13 @@ async function moneyView() {
   view.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { mn.tab = b.dataset.tab; mn.edit = null; moneyView(); });
   if ($('#myear')) $('#myear').onchange = e => { mn.year = +e.target.value; moneyView(); };
   let busy = false;
-  const done = async (fn, msg, after) => {
+  // saved: the form or table row being saved. Everything else typed on the page is kept through the redraw.
+  const done = async (fn, msg, after, saved) => {
     if (busy) return;
     busy = true;
     const buttons = [...view.querySelectorAll('button:not(:disabled)')];
     buttons.forEach(b => { b.disabled = true; });
-    try { await fn(); after?.(); await moneyView(); if (msg) banner(msg, 'ok'); }
+    try { await fn(); after?.(); await redraw(moneyView, saved); if (msg) banner(msg, 'ok'); }
     catch (err) { if (err.message !== 'login') banner(err.message, true); buttons.forEach(b => { b.disabled = false; }); }
     finally { busy = false; }
   };
@@ -2041,17 +2228,17 @@ async function moneyView() {
     $('#mcsv').onclick = () => downloadCsv(`profit-and-loss-${M.year}.csv`, [['', ...P.months.map(m => mlabel(m.month)), 'Total'],
       ['Booked', ...P.months.map(m => m.gross), P.total.gross], ['Channel fees', ...P.months.map(m => -m.fees), -P.total.fees], ['Income', ...P.months.map(m => m.net), P.total.net],
       ...P.expenses.map(x => [x.category, ...x.months.map(v => -v), -x.total]), ['Expenses', ...P.months.map(m => -m.expenses), -P.total.expenses], ['Profit', ...P.months.map(m => m.profit), P.total.profit]]);
-    $('#mset').onsubmit = e => { e.preventDefault(); done(() => api('/money/settings', { method: 'POST', body: { cleaningPerStay: e.target.cleaningPerStay.value } }), 'Saved.'); };
+    $('#mset').onsubmit = e => { e.preventDefault(); done(() => api('/money/settings', { method: 'POST', body: { cleaningPerStay: e.target.cleaningPerStay.value } }), 'Saved.', null, e.target); };
   }
   if (mn.tab === 'expenses') {
     $('#mexp').onsubmit = async e => {
       e.preventDefault();
       const f = e.target, file = f.receipt.files[0];
       const body = { id: mn.edit?.id, date: f.date.value, category: f.category.value, amount: f.amount.value, vendor: f.vendor.value, description: f.description.value,
-        repeat: f.repeat.checked ? 'monthly' : null, until: f.until.value, propertyId: f.propertyId?.value ?? null };
+        repeat: f.repeat.checked ? 'monthly' : null, until: f.until.value, propertyId: f.propertyId?.value ?? null, removeReceipt: !file && !!f.removeReceipt?.checked };
       try { if (file) body.receipt = await fileToDataUrl(file); } catch { return banner('Couldn\'t read that receipt.', true); }
       // The edit is only cleared once it's saved: a failed save retried must update, not add a second expense.
-      done(() => api('/money/expense', { method: 'POST', body }), mn.edit ? 'Expense updated.' : 'Expense added.', () => { mn.edit = null; });
+      done(() => api('/money/expense', { method: 'POST', body }), mn.edit ? 'Expense updated.' : 'Expense added.', () => { mn.edit = null; }, f);
     };
     if ($('#mcancel')) $('#mcancel').onclick = () => { mn.edit = null; moneyView(); };
     view.querySelectorAll('[data-edit]').forEach(a => a.onclick = ev => { ev.preventDefault(); mn.edit = M.expenses.find(x => x.id === +a.dataset.edit); moneyView(); });
@@ -2059,9 +2246,10 @@ async function moneyView() {
     $('#mexpcsv').onclick = () => downloadCsv(`expenses-${M.year}.csv`, [['Date', 'Category', 'Vendor', 'Note', 'Amount', 'Repeats', 'Until'],
       ...M.expenses.map(x => [x.date, x.category, x.vendor, x.description, x.amount, x.repeat || '', x.until || ''])]);
   }
+  if ($('#mpay')) $('#mpay').onsubmit = e => e.preventDefault();   // each row has its own Save
   if (mn.tab === 'payouts') view.querySelectorAll('.msavep').forEach(b => b.onclick = () => {
     const tr = b.closest('tr'), [amt, on] = tr.querySelectorAll('input');
-    done(() => api('/money/payout', { method: 'POST', body: { bookingId: +tr.dataset.id, amount: amt.value, receivedOn: on.value } }), amt.value ? 'Payout saved.' : 'Cleared.');
+    done(() => api('/money/payout', { method: 'POST', body: { bookingId: +tr.dataset.id, amount: amt.value, receivedOn: on.value } }), amt.value ? 'Payout saved.' : 'Cleared.', null, tr);
   });
   if (mn.tab === 'tax') {
     const wire = () => view.querySelectorAll('.rate .rm').forEach(b => b.onclick = () => b.closest('.rate').remove());
@@ -2071,7 +2259,7 @@ async function moneyView() {
       e.preventDefault();
       const remits = Object.fromEntries(M.channels.map(c => [c, e.target.elements[`remit_${c}`].checked]));
       const taxes = [...view.querySelectorAll('.rate')].map(r => ({ name: r.querySelector('[data-k=name]').value, pct: r.querySelector('[data-k=pct]').value })).filter(t => t.name || t.pct);
-      done(() => api('/money/settings', { method: 'POST', body: { remits, taxes } }), 'Tax settings saved.');
+      done(() => api('/money/settings', { method: 'POST', body: { remits, taxes } }), 'Tax settings saved.', null, e.target);
     };
     $('#mtaxcsv').onclick = () => downloadCsv(`lodging-tax-${M.year}.csv`, [['Month', 'Collected by channels', 'You report', ...T.settings.taxes.map(t => `${t.name} (${t.pct}%)`), 'Estimated due'],
       ...T.months.map(m => [m.month, m.remitted, m.owner, ...m.byTax.map(x => x.amount), m.due])]);
@@ -2101,28 +2289,33 @@ async function render() {
   renderSeq++;
   document.querySelectorAll('a[data-r]').forEach(a => a.classList.toggle('on', a.dataset.r === r));
   setMenu(false);
+  hideTip();   // the pricing tooltip lives outside the view; the night it pointed at is about to go
   try {
     // Nothing to show until Beds24 is connected or demo data is loaded; a connected account with no stays yet is fine.
     if (status.empty && !status.connected && !status.demo && r !== 'settings') return location.hash = '#/settings';
     await (routes[r] || dashboard)();
+    shown = r;
     restoreDrafts(r);
     banner(stickyBanner, true);   // the page is up: an earlier page's error has had its say
   } catch (e) { if (e.message !== 'login') banner(e.message, true); }
-  finally { drafts = null; }
+  finally { if (!document.body.classList.contains('signed-out')) drafts = null; }   // signed out: kept for after the sign-in
 }
 
 async function boot(keepProp) {
+  // "always": these belong to the whole app, not to one page, so tapping a menu item while they load must not drop them.
+  const seq = renderSeq;
   try {
-    status = await api('/status');
+    status = await api('/status', { always: true });
     document.body.classList.remove('signed-out');
     setUnread(status.unreadMessages || 0);
     const cur = prop();
-    const props = await api('/properties');
+    const props = await api('/properties', { always: true });
     $('#prop').innerHTML = '<option value="">All properties</option>' + props.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join('');
     if (keepProp) $('#prop').value = cur;
     $('#prop').hidden = props.length < 2;   // nothing to filter with a single property
     stickyBanner = status.lastSyncError ? 'Last sync failed: ' + status.lastSyncError : '';
     banner(stickyBanner, true);
+    if (seq !== renderSeq && !drafts) takeDrafts();   // moved on meanwhile: keep what was typed on the new page
     await render();
   } catch (e) { if (e.message !== 'login') banner(e.message, true); }
 }
@@ -2134,6 +2327,7 @@ window.onunhandledrejection = e => { const m = e.reason?.message; if (!m) return
 // Phone menu: the sidebar slides in; it closes on navigation, the backdrop, or Escape.
 function setMenu(open) {
   $('#side').classList.toggle('open', open);
+  document.body.classList.toggle('menu-open', open);   // the page behind doesn't scroll
   $('#scrim').hidden = !open;
   $('#menubtn').setAttribute('aria-expanded', String(open));
 }
@@ -2142,6 +2336,10 @@ $('#scrim').onclick = () => setMenu(false);
 document.addEventListener('keydown', e => { if (e.key === 'Escape') setMenu(false); });
 $('#side').addEventListener('click', e => { if (e.target.closest('a')) setMenu(false); });
 $('#sync').onclick = () => status.connected ? act(() => api('/sync', { method: 'POST' })) : (location.hash = '#/settings');
-$('#prop').onchange = render;
-window.onhashchange = render;
+$('#prop').onchange = () => { takeDrafts(); render(); };   // forms tied to a property or room only get their own values back
+// Leaving Automations with an edited editor open asks first; "Cancel" puts the address back and leaves the page as it is.
+window.onhashchange = e => {
+  if (shown === 'automations' && routeOf()[0] !== 'automations' && e.oldURL && !amLeaveOk()) return history.replaceState(history.state, '', e.oldURL);
+  render();
+};
 boot();

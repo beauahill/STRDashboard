@@ -62,13 +62,20 @@ export function codeCandidates(booking) {
 const locksForRoom = (db, roomId) => db.prepare('SELECT * FROM locks WHERE room_id = ? ORDER BY name').all(roomId);
 const json = v => JSON.stringify(v || []);
 
-/** Every code currently on a lock (ours and others), keyed by device. Used for conflicts and the Locks page. */
-async function readLockCodes(seam, deviceIds) {
+/**
+ * Every code currently on a lock (ours and others), keyed by device. Used for conflicts and the Locks page. A lock
+ * Seam can't list codes for is left out (and noted in `failed`) so the others are still served; if none can be read
+ * (a rejected key, a Seam outage) that is the error.
+ */
+async function readLockCodes(seam, deviceIds, failed = []) {
   const out = {};
   for (const id of deviceIds) {
-    const [managed, unmanaged] = await Promise.all([seam.accessCodes(id), seam.unmanagedCodes(id).catch(() => [])]);
-    out[id] = { managed, unmanaged };
+    try {
+      const [managed, unmanaged] = await Promise.all([seam.accessCodes(id), seam.unmanagedCodes(id).catch(() => [])]);
+      out[id] = { managed, unmanaged };
+    } catch (e) { failed.push({ id, error: e }); }
   }
+  if (failed.length && failed.length === deviceIds.length) throw failed[0].error;
   return out;
 }
 
@@ -77,7 +84,7 @@ async function readLockCodes(seam, deviceIds) {
  * (and left alone) rather than deleted, and a list with no locks at all is refused while locks are known: a key for
  * another workspace, or a Yale account that came unlinked, mustn't wipe the setup and silence every door alert.
  */
-export async function refreshLocks(db, seam) {
+export async function refreshLocks(db, seam, at = Date.now()) {
   const devices = (await seam.devices()).filter(d => d.can_program_online_access_codes === true || /lock/i.test(d.device_type || ''));
   if (!devices.length && db.prepare('SELECT 1 FROM locks').get()) throw userError('Seam listed no locks — is this the right workspace key, and is the Yale account still connected? Nothing was changed.');
   const now = new Date().toISOString();
@@ -90,6 +97,7 @@ export async function refreshLocks(db, seam) {
   }
   const ids = devices.map(d => d.device_id);
   db.prepare(`UPDATE locks SET missing = 1, online = 0 WHERE device_id NOT IN (${ids.map(() => '?').join(',') || "''"})`).run(...ids);
+  setSetting(db, 'door_locks_refreshed', new Date(at).toISOString());
   return devices.length;
 }
 
@@ -99,22 +107,53 @@ export function assignLock(db, deviceId, roomId) {
   db.prepare('UPDATE locks SET room_id = ? WHERE device_id = ?').run(roomId, deviceId);
 }
 
+const STALE = 30 * 60e3;       // door codes not brought up to date for this long is a problem to tell the owner about
+const started = Date.now();    // "not for 30 minutes" only counts time this process was up for
+
 /**
  * Bring every lock in line with the bookings. Safe to run repeatedly: it only changes what differs.
- * Returns counts plus any problems, which are also stored per booking for the dashboard.
+ * Returns counts plus any problems, which are also stored per booking for the dashboard. A run that fails, or that
+ * couldn't read one of the locks, is recorded (`door_run_error`) so doorAlerts can say that codes aren't being kept
+ * up to date; `door_ok_at` is the last run that reached every lock.
  */
 export async function reconcileDoorCodes(db, seam, beds24, now = Date.now()) {
-  const s = doorSettings(db);
+  try {
+    const s = doorSettings(db);
+    // Lock status (online, battery, still listed by Seam) is brought up to date about once an hour. If that fails the
+    // run goes on with what is known: reading the locks' codes below decides whether Seam is reachable.
+    if (s.auto && seam?.apiKey && !(now - Date.parse(getSetting(db, 'door_locks_refreshed')) < 3600e3) && db.prepare('SELECT 1 FROM locks').get()) {
+      await refreshLocks(db, seam, now).catch(() => {});
+    }
+    return await reconcile(db, seam, beds24, now, s);
+  } catch (e) {
+    try { setSetting(db, 'door_run_error', e.message); } catch {}
+    throw e;
+  }
+}
+
+async function reconcile(db, seam, beds24, now, s) {
   const result = { created: 0, updated: 0, removed: 0, problems: [] };
-  if (!s.auto || !seam?.apiKey) return { ...result, skipped: !s.auto ? 'automatic codes are off' : 'no Seam API key' };
+  // Nothing to keep up to date (codes switched off, no lock to put them on) counts as up to date.
+  const idle = why => { setSetting(db, 'door_ok_at', new Date(now).toISOString()); return { ...result, skipped: why }; };
+  if (!s.auto) return idle('automatic codes are off');
+  if (!seam?.apiKey) return { ...result, skipped: 'no Seam API key' };
   // A lock Seam has stopped listing keeps its room but is out of reach: nothing is written to it or removed from it.
   const assigned = db.prepare('SELECT * FROM locks WHERE room_id IS NOT NULL ORDER BY name').all();
-  const locks = assigned.filter(l => !l.missing);
+  let locks = assigned.filter(l => !l.missing);
   const missing = new Set(db.prepare('SELECT device_id FROM locks WHERE missing = 1').all().map(l => l.device_id));
-  if (!locks.length) return { ...result, skipped: 'no locks assigned to a room' };
+  if (!locks.length) return idle('no locks assigned to a room');
 
   const today = localToday(s.tz, now);
-  const lockCodes = await readLockCodes(seam, locks.map(l => l.device_id));
+  // A lock whose codes can't be read this time is treated like a missing one for this run, so one bad lock doesn't
+  // stop the others getting their codes.
+  const unread = [];
+  const lockCodes = await readLockCodes(seam, locks.map(l => l.device_id), unread);
+  for (const u of unread) {
+    missing.add(u.id);
+    result.problems.push({ lock: locks.find(l => l.device_id === u.id).name, message: `Couldn't read this lock's codes: ${u.error.message}` });
+  }
+  const unreadNames = unread.map(u => locks.find(l => l.device_id === u.id).name);
+  locks = locks.filter(l => lockCodes[l.device_id]);
   const stamp = new Date(now).toISOString();
   const rooms = [...new Set(locks.map(l => l.room_id))];
 
@@ -196,10 +235,10 @@ export async function reconcileDoorCodes(db, seam, beds24, now = Date.now()) {
     // Seam) means: pick the next option now, based on what Seam reports at this moment.
     const refused = roomLocks.some(l => lockCodes[l.device_id].managed.some(c => ours.has(c.access_code_id) &&
       (c.errors || []).some(e => /duplicate_code_on_device|code_constraints_violated/.test(e.error_code))));
-    // A guest who already has the code (the stay has begun, or it's on the Beds24 booking with check-in within a day,
-    // so the check-in message may have gone out) is never moved to another code behind their back: the owner is told
-    // to change the other code instead, on the dashboard and the phone.
-    const told = !!row && (Date.parse(startsAt) <= now || (row.beds24_written === row.code && b.arrival <= addDays(today, 1)));
+    // A guest who already has the code (the stay has begun, it's on the Beds24 booking with check-in within a day, a
+    // message to them contains it, or their guidebook is already showing it) is never moved to another code behind
+    // their back: the owner is told to change the other code instead, on the dashboard and the phone.
+    const told = !!row && (Date.parse(startsAt) <= now || (row.beds24_written === row.code && b.arrival <= addDays(today, 1)) || guestHasCode(db, b, row.code, today));
     let clash = null;
     if (!row || refused || inUse.has(row.code)) {
       if (told) {
@@ -265,7 +304,23 @@ export async function reconcileDoorCodes(db, seam, beds24, now = Date.now()) {
   }
   setSetting(db, 'door_last_run', stamp);
   setSetting(db, 'door_last_problems', JSON.stringify(result.problems));
+  setSetting(db, 'door_run_error', unread.length ? `Couldn't read the codes on ${unreadNames.join(', ')}: ${unread[0].error.message}` : null);
+  if (!unread.length) setSetting(db, 'door_ok_at', stamp);
   return result;
+}
+
+/**
+ * Whether the guest has been given this code already: a message sent to them (an automation, or the host in the
+ * thread) contains it, or the guidebook's door-code window for the stay has opened.
+ */
+function guestHasCode(db, b, code, today) {
+  const has = new RegExp(`(^|\\D)${code}(\\D|$)`);
+  if (db.prepare("SELECT body FROM automation_sends WHERE booking_id = ? AND status IN ('sent','sent_manual')").all(b.id).some(r => has.test(r.body || ''))) return true;
+  if (db.prepare("SELECT body FROM messages WHERE booking_id = ? AND source NOT IN ('guest','internalNote')").all(b.id).some(r => has.test(r.body || ''))) return true;
+  // The guidebook shows the code from N days before arrival (the property's guide setting; 1 unless changed).
+  let days = 1;
+  try { days = JSON.parse(getSetting(db, `guide_${b.property_id}`) || '{}').codeDaysBefore ?? 1; } catch {}
+  return today >= addDays(b.arrival, -days);
 }
 
 // The same instant; or, given `by`, both at or before it (a start that has passed, or was sent as "a minute from now", needn't be re-sent).
@@ -289,9 +344,14 @@ export function doorCodesFor(db, bookingIds, now = Date.now()) {
   const out = {};
   if (!bookingIds.length) return out;
   const locks = Object.fromEntries(db.prepare('SELECT device_id, name FROM locks').all().map(l => [l.device_id, l.name]));
+  const roomLocks = db.prepare('SELECT l.device_id FROM locks l JOIN bookings b ON b.room_id = l.room_id WHERE b.id = ? ORDER BY l.name');
   for (const row of db.prepare(`SELECT * FROM door_codes WHERE booking_id IN (${bookingIds.map(() => '?').join(',')})`).all(...bookingIds)) {
     const devs = db.prepare('SELECT * FROM door_code_devices WHERE booking_id = ?').all(row.booking_id);
     const perLock = devs.map(d => ({ lock: locks[d.device_id] || d.device_id, ...codeState(d, row.starts_at, now) }));
+    // A lock of the stay's room that never got the code counts too: the code isn't "on every lock" without it.
+    for (const l of roomLocks.all(row.booking_id)) {
+      if (!devs.some(d => d.device_id === l.device_id)) perLock.push({ lock: locks[l.device_id], ...codeState(null, row.starts_at, now) });
+    }
     const ok = perLock.length > 0 && perLock.every(l => ['set', 'scheduled'].includes(l.state));
     out[row.booking_id] = { code: row.code, startsAt: row.starts_at, endsAt: row.ends_at, perLock, ok,
       beds24: row.beds24_error ? { ok: false, message: row.beds24_error } : { ok: row.beds24_written === row.code } };
@@ -304,15 +364,16 @@ export function doorCodesFor(db, bookingIds, now = Date.now()) {
  * window) and don't have a working code on every lock; or one alert when automatic codes are on, a guest is coming and
  * no lock is assigned to a room (or Seam no longer lists any). Empty when automatic guest codes are off.
  */
-export function doorAlerts(db, { days = 3, now = Date.now() } = {}) {
+export function doorAlerts(db, { days = 3, now = Date.now(), upSince = started } = {}) {
   const ds = doorSettings(db);
   if (!ds.auto) return [];
   const today = localToday(ds.tz, now), limit = addDays(today, Math.min(days, ds.lookahead));
   const locks = db.prepare('SELECT room_id, missing FROM locks WHERE room_id IS NOT NULL').all();
   const lockRooms = new Set(locks.map(l => l.room_id)), present = new Set(locks.filter(l => !l.missing).map(l => l.room_id));
-  const soon = db.prepare(`SELECT id, guest_name, arrival, departure, room_id, first_seen, modified_at FROM bookings WHERE status IN ('confirmed','new')
-    AND source = 'beds24' AND departure >= ? AND arrival <= ? ORDER BY arrival, id`).all(today, limit)
+  const window = db.prepare(`SELECT id, guest_name, arrival, departure, room_id, first_seen, modified_at FROM bookings WHERE status IN ('confirmed','new')
+    AND source = 'beds24' AND departure >= ? AND arrival <= ? ORDER BY arrival, id`).all(today, addDays(today, Math.max(days, ds.lookahead)))
     .filter(b => Date.parse(zonedTimeToUtc(b.departure, ds.checkout, ds.tz)) > now);   // checked out already: nothing to open
+  const soon = window.filter(b => b.arrival <= limit);
   const item = (b, problem) => ({ id: b.id, guest: b.guest_name, arrival: b.arrival, firstSeen: b.first_seen, inHouse: b.arrival < today, checkin: b.arrival === today, problem });
   if (!present.size) return soon.length ? [item(soon[0], lockRooms.size ? 'Seam no longer lists any lock' : 'No lock is assigned to a room')] : [];
   const stays = soon.filter(b => lockRooms.has(b.room_id));
@@ -321,10 +382,21 @@ export function doorAlerts(db, { days = 3, now = Date.now() } = {}) {
   const lastRun = Date.parse(getSetting(db, 'door_last_run'));
   const looked = b => lastRun >= (Date.parse(b.modified_at) || Date.parse(b.first_seen) || 0);
   const out = [];
+  // Codes are only right while the runs keep working. When none has reached every lock for half an hour (Seam is
+  // rejecting the key or down, a lock can't be read, the runs have stopped) nothing below can be trusted: new guests
+  // get no code and cancelled ones keep theirs. Said once, against the next guest inside the code window; `run`
+  // (when it last worked) tells one such spell from the next.
+  const okAt = Date.parse(getSetting(db, 'door_ok_at')) || 0;
+  const next = window.find(b => lockRooms.has(b.room_id));
+  if (next && Math.max(okAt, upSince) < now - STALE) {
+    const why = getSetting(db, 'door_run_error') || getSetting(db, 'door_error') || 'no run has finished';
+    out.push({ ...item(next, `Door codes aren't being kept up to date${okAt ? ` (last worked ${new Date(okAt).toLocaleString('en-US', { timeZone: ds.tz, month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })})` : ''}: ${why}`), run: okAt ? new Date(okAt).toISOString() : 'never' });
+  }
   for (const b of stays) {
     const c = codes[b.id];
     if (c?.ok) continue;
-    const failing = c?.perLock.find(l => !['set', 'scheduled'].includes(l.state))?.label;
+    // A lock the code was never put on is like having no code: not a problem until a run has had its turn.
+    const failing = c?.perLock.find(l => !['set', 'scheduled'].includes(l.state) && (l.state !== 'missing' || looked(b)))?.label;
     if (failing) out.push(item(b, failing));
     else if (!present.has(b.room_id)) out.push(item(b, "Seam no longer lists this room's lock"));
     else if (looked(b)) out.push(item(b, 'No door code yet'));

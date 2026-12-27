@@ -11,6 +11,13 @@ test('channel normalization', () => {
   assert.equal(normalizeChannel({ channel: 'booking' }), 'Booking.com');
   assert.equal(normalizeChannel({ referer: 'HomeAway' , channel: 'x'}), 'VRBO');
   assert.equal(normalizeChannel({}), 'Direct');
+  // Typed into Beds24 by hand (channel "direct") with the channel as referrer: still that channel's stay.
+  assert.equal(normalizeChannel({ channel: 'direct', referer: 'VRBO' }), 'VRBO');
+  assert.equal(normalizeChannel({ referer: 'Vrbo, manual entry' }), 'VRBO');
+  assert.equal(normalizeChannel({ channel: 'direct', referer: 'Booking.com' }), 'Booking.com');
+  assert.equal(normalizeChannel({ channel: 'direct', referer: 'Airbnb' }), 'Airbnb');
+  assert.equal(normalizeChannel({ channel: 'direct', referer: 'Returning guest' }), 'Direct');
+  assert.equal(normalizeChannel({ channel: 'bookingpage', referer: 'Booking page' }), 'Direct');
 });
 
 test('mapBooking', () => {
@@ -122,4 +129,28 @@ test('a room with quantity 0, or one Beds24 no longer lists, is kept but is not 
   assert.equal(qty(600), 1, 'an empty reply retires nothing');
   upsertProperties(db, rooms({ id: 600, name: 'Whole house', qty: 0 }));
   assert.equal(periodStats(db, '2026-09-01', '2026-10-01', 500).available, 30, 'never fewer than one unit, so nothing divides by zero');
+});
+
+test('pending requests are live Beds24 requests for stays that have not ended', () => {
+  const db = openDb(':memory:');
+  upsertProperties(db, [{ id: 1, name: 'A', roomTypes: [{ id: 10, name: 'A1' }] }]);
+  const add = db.prepare("INSERT INTO bookings(id,property_id,room_id,status,channel,arrival,departure,nights,source) VALUES(?,1,10,'request','Airbnb',?,?,2,?)");
+  add.run(-5, '2025-09-20', '2025-09-22', 'guesty');     // a "Reserved" row from the Guesty export
+  add.run(-6, '2026-12-28', '2026-12-30', 'guesty');
+  add.run(1, '2026-11-01', '2026-11-03', 'beds24');      // never answered, long past
+  add.run(2, '2026-12-20', '2026-12-22', 'beds24');
+  add.run(3, '2026-12-15', '2026-12-16', 'beds24');      // leaves today
+  assert.equal(summary(db, '2026-12-16').pending, 2);
+  assert.equal(summary(db, '2026-12-16', 1).pending, 2);
+  assert.equal(summary(db, '2026-12-16', 99).pending, 0);
+});
+
+test('the calendar leaves out a retired room unless one of its stays is in view', async () => {
+  const { calendar } = await import('../server/stats.js');
+  const { upsertBookings } = await import('../server/sync.js');
+  const db = openDb(':memory:');
+  upsertProperties(db, [{ id: 1, name: 'A', roomTypes: [{ id: 10, name: 'House', qty: 1 }, { id: 11, name: 'Old listing', qty: 0 }] }]);
+  upsertBookings(db, [{ id: 1, propertyId: 1, roomId: 11, status: 'confirmed', arrival: '2026-03-03', departure: '2026-03-06', price: 300 }]);
+  assert.deepEqual(calendar(db, '2026-12-01', 35).rooms.map(r => ({ ...r })), [{ id: 10, name: 'House', property_id: 1, property_name: 'A' }]);
+  assert.deepEqual(calendar(db, '2026-03-01', 35).rooms.map(r => r.id), [10, 11], 'its history is still shown');
 });

@@ -102,8 +102,24 @@ export function saveCheckin(db, bookingId, { name, agree, idDataUrl }, meta = {}
   db.prepare(`INSERT INTO guide_checkins(booking_id, name, signed_at, ip, user_agent, id_mime, id_data, id_deleted_at) VALUES(?,?,?,?,?,?,?,NULL)
     ON CONFLICT(booking_id) DO UPDATE SET name = excluded.name, signed_at = excluded.signed_at, ip = excluded.ip, user_agent = excluded.user_agent,
     id_mime = excluded.id_mime, id_data = excluded.id_data, id_deleted_at = NULL`)
-    .run(bookingId, full, new Date().toISOString(), String(meta.ip || '').slice(0, 64), String(meta.userAgent || '').slice(0, 300), m[1], data);
+    .run(bookingId, full, new Date(now).toISOString(), String(meta.ip || '').slice(0, 64), String(meta.userAgent || '').slice(0, 300), m[1], data);
   return checkinFor(db, bookingId);
+}
+
+// The check-in form is open to anyone holding a guidebook link, and each try uploads a photo: a handful of tries per
+// booking and per address in ten minutes is plenty for a guest, and stops the link being used to flood the server.
+const tries = new Map();
+const TRY_WINDOW = 10 * 60e3, TRY_MAX = { booking: 8, ip: 20 };
+/** Count a check-in attempt; false when this booking or address has made too many lately. Call before reading the upload. */
+export function checkinAllowed(bookingId, ip, now = Date.now()) {
+  for (const [k, t] of tries) if (t.until <= now) tries.delete(k);
+  let ok = true;
+  for (const [kind, id] of [['booking', bookingId], ['ip', ip || '']]) {
+    const k = `${kind}:${id}`, t = tries.get(k) || { n: 0, until: now + TRY_WINDOW };
+    if (++t.n > TRY_MAX[kind]) ok = false;
+    if (tries.has(k) || tries.size < 5000) tries.set(k, t);
+  }
+  return ok;
 }
 
 export const checkinId = (db, bookingId) => db.prepare('SELECT id_mime, id_data FROM guide_checkins WHERE booking_id = ? AND id_data IS NOT NULL').get(bookingId) || null;
@@ -126,17 +142,19 @@ export function guideFor(db, bookingId, now = Date.now()) {
   const g = guideSettings(db, b.property_id), ds = doorSettings(db);
   const today = localToday(ds.tz, now);
   const checkOutAt = Date.parse(zonedTimeToUtc(b.departure, ds.checkout, ds.tz));
-  // Inquiries, pending requests and blocks never reach "access": no address or door code until the stay is booked.
+  // Only a booked stay has a guidebook. A booking cancelled or removed in Beds24 is 'cancelled'; an inquiry, a pending
+  // request or a block is 'pending': both get a bare page, with nothing about the house on it.
   const confirmed = ['confirmed', 'new'].includes(b.status);
-  const phase = b.status === 'cancelled' ? 'cancelled' : now >= checkOutAt ? 'after' : confirmed && today >= addDays(b.arrival, -g.codeDaysBefore) ? 'access' : 'before';
+  const phase = ['cancelled', 'deleted'].includes(b.status) ? 'cancelled' : !confirmed ? 'pending'
+    : now >= checkOutAt ? 'after' : today >= addDays(b.arrival, -g.codeDaysBefore) ? 'access' : 'before';
   const listing = jsonSetting(db, `listing_cache_${b.property_id}`, null), vars = jsonSetting(db, `vars_${b.property_id}`, {});
   const lp = listing?.property || {};
   const address = vars.address || [lp.address, lp.city, lp.state, lp.postcode].filter(Boolean).join(', ');
   const needsCheckin = confirmed && g.requireDirect && b.channel === 'Direct' && b.source === 'beds24' && !checkinFor(db, bookingId)?.signed_at;
   const access = phase === 'access' && !needsCheckin;
-  // The Wi-Fi password only while the guest can be in the house (plus the day after checkout); long after checkout
-  // the link stops being a guidebook at all.
-  const wifi = phase === 'access' || (phase === 'after' && today <= addDays(b.departure, 1));
+  // The Wi-Fi password only while the guest can be in the house (plus the day after checkout), and like the door code
+  // not before a direct guest has checked in online; long after checkout the link stops being a guidebook at all.
+  const wifi = access || (phase === 'after' && today <= addDays(b.departure, 1));
   const over = phase === 'after' && today > addDays(b.departure, 60);
   // The agreement lives on the booking site, whose default web address exists even if the site was never set up.
   let termsUrl = null;
@@ -181,9 +199,10 @@ ${body}</body></html>`;
 export function renderGuide(G, { token }) {
   if (!G) return null;
   const g = G.guide, b = G.booking;
-  // A cancelled booking, or one long over, gets a bare page: nothing in the guidebook is that guest's business any more.
-  if (G.phase === 'cancelled' || G.over) {
-    return shell(G, '', `<main><section><div class="note">${G.phase === 'cancelled' ? 'This booking was cancelled.' : 'This stay is over. Thanks for staying with us!'}</div></section></main>`);
+  // A cancelled booking, one that isn't a booking yet, or one long over, gets a bare page: nothing in the guidebook is
+  // that guest's business (any more, or yet).
+  if (G.phase === 'cancelled' || G.phase === 'pending' || G.over) {
+    return shell(G, '', `<main><section><div class="note">${G.phase === 'cancelled' ? 'This booking was cancelled.' : G.phase === 'pending' ? 'This booking isn\'t confirmed yet. Your guidebook will be here once it is.' : 'This stay is over. Thanks for staying with us!'}</div></section></main>`);
   }
   const sec = (id, title, body) => body ? `<section id="${id}"><h2>${esc(title)}</h2>${body}</section>` : '';
   const checklist = g.checkout.split('\n').map(x => x.trim()).filter(Boolean);
@@ -229,11 +248,26 @@ ${sec('help', 'Help', `${g.phone ? `<p>Call or text: <a href="tel:${esc(g.phone.
     const file = f.elements.idphoto.files[0]; if (!file) return;
     btn.disabled = true; btn.textContent = 'Uploading…';
     try {
-      const img = await createImageBitmap(file), scale = Math.min(1, 1800 / Math.max(img.width, img.height));
-      const c = document.createElement('canvas'); c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
-      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      // Shrink the photo in the browser. Not every browser can decode every photo with createImageBitmap (or has it at
+      // all): an <img> is tried next, and a JPEG, PNG or WebP that still can't be drawn is sent as it is.
+      const decode = async () => {
+        try { return await createImageBitmap(file); } catch {}
+        return new Promise((ok, no) => { const im = new Image(); im.onload = () => ok(im); im.onerror = () => no(new Error('decode')); im.src = URL.createObjectURL(file); });
+      };
+      const asIs = () => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = () => no(new Error('read')); r.readAsDataURL(file); });
+      let idDataUrl;
+      try {
+        const img = await decode(), w = img.naturalWidth || img.width, h = img.naturalHeight || img.height, scale = Math.min(1, 1800 / Math.max(w, h));
+        const c = document.createElement('canvas'); c.width = Math.round(w * scale); c.height = Math.round(h * scale);
+        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+        idDataUrl = c.toDataURL('image/jpeg', 0.85);
+        if (!/^data:image\\/jpeg/.test(idDataUrl)) throw new Error('canvas');
+      } catch {
+        if (!/^image\\/(jpeg|png|webp)$/.test(file.type) || file.size > 5e6) throw new Error('That photo couldn\\'t be read on this device. Please take a new photo, or choose a JPEG or PNG under 5 MB.');
+        idDataUrl = await asIs();
+      }
       const res = await fetch(location.pathname.replace(/\\/$/, '') + '/checkin', { method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ name: f.elements.fullname.value, agree: f.elements.agree.checked, idDataUrl: c.toDataURL('image/jpeg', 0.85) }) });
+        body: JSON.stringify({ name: f.elements.fullname.value, agree: f.elements.agree.checked, idDataUrl }) });
       const j = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(j.error || 'Something went wrong. Please try again.');
       location.reload();

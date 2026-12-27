@@ -271,3 +271,91 @@ test('a failed auto-pricing push stays on the Pricing page while the room waits,
   assert.equal(tries, 2);
   assert.equal(getSetting(db, 'pricing_auto_error_600'), null);
 });
+
+test('an emptied rule is refused, and one saved empty by an older version reads as the default', async () => {
+  const db = setup({ farOutPct: 5 });
+  for (const k of ['rounding', 'minStay', 'lastMinuteDays', 'lastMinutePct', 'farOutDays', 'farOutPct', 'pacingMax', 'gapPct', 'demandStepPct', 'demandMax', 'autoHorizon', 'autoThreshold', 'autoMaxChangePct']) {
+    assert.throws(() => savePricingSettings(db, 600, { [k]: '' }), e => e.status === 400 && /can't be empty/.test(e.message), k);
+    assert.throws(() => savePricingSettings(db, 600, { [k]: null }), /can't be empty/, k);
+  }
+  assert.throws(() => savePricingSettings(db, 600, { autoMaxChangePct: '' }), /Auto-pricing max % change per day can't be empty: enter a number from 5 to 100/);
+  const s = savePricingSettings(db, 600, { min: '', max: '' });
+  assert.deepEqual([s.min, s.max], [null, null], 'the floor and ceiling may be left empty');
+
+  // What an older version saved when those boxes were emptied.
+  setSetting(db, 'pricing_600', JSON.stringify({ ...JSON.parse(getSetting(db, 'pricing_600')), auto: true, farOutDays: null, minStay: null, autoHorizon: null, autoMaxChangePct: null, rounding: null }));
+  const read = pricingSettings(db, 600);
+  assert.deepEqual([read.farOutDays, read.minStay, read.autoHorizon, read.autoMaxChangePct, read.rounding], [120, 2, 180, 25, 5]);
+  const rec = recommend(db, 600, { days: 5, today: TODAY });
+  assert.ok(rec.nights.every(n => n.minStay === 2 && n.price === 200 && !n.factors.some(f => /far ahead/i.test(f.label))), 'no far-ahead premium on next week, minimum stay 2');
+  const cal = new FakeCal();
+  for (let i = 0; i < 30; i++) cal.days.set(`600|${d(i)}`, { price1: 50, minStay: 2 });
+  await syncCalendar(db, cal, TODAY, d(30));
+  const [r] = await autoPrice(db, cal, TODAY);
+  assert.equal(r.applied, 180, 'the default 180 nights are priced, not none of them with the day marked done');
+  assert.deepEqual(cal.posts[0][0].calendar[0], { from: d(0), to: d(29), price1: 60, minStay: 2 }, 'and the 25% cap still holds: $50 goes to $60 ($62.50 rounded to $5), not $200');
+});
+
+test('the auto-pricing cap never freezes a price or moves it away from the recommendation', () => {
+  const one = (current, price, extra = {}, maxChangePct = 5) => pendingChanges({ settings: { rounding: 10, ...extra }, nights: [{ date: d(1), price, minStay: 2, current, currentMinStay: 2 }] }, { threshold: 5, maxChangePct })[0]?.price;
+  assert.equal(one(190, 200), 200, '5% of $190 is under a $10 step: one step up, to the recommendation');
+  assert.equal(one(152, 200), 160, 'up to the next $10, not down to $150');
+  assert.equal(one(150, 200), 160);
+  assert.equal(one(210, 200), 200, 'and the same coming down');
+  assert.equal(one(248, 200), 240, 'down to the next $10, not up to $250');
+  assert.equal(one(250, 200), 240);
+  assert.equal(one(100, 200), 110, '$105 rounds down to $100, so one step');
+  assert.equal(one(192, 199, { min: 195, max: 199 }, 1), 199, 'never past the recommendation (here a ceiling that is not a multiple of $10)');
+  assert.equal(one(400, 200), 380, 'a cap wider than a step works as before: 5% off $400');
+  assert.equal(one(150, 200, { rounding: 1 }), 157, 'and so does $1 rounding: $157.50 rounded down so the cap holds');
+});
+
+test('a gap shorter than an event\'s minimum stay is still bookable', () => {
+  const db = setup({ gapPct: -10, minStay: 2 });
+  saveEvent(db, { name: 'Big weekend', start_date: d(10), end_date: d(13), pct: 50, min_stay: 3 });
+  upsertBookings(db, [
+    { id: 1, propertyId: 500, roomId: 600, status: 'confirmed', arrival: d(8), departure: d(11), firstName: 'A' },
+    { id: 2, propertyId: 500, roomId: 600, status: 'confirmed', arrival: d(13), departure: d(15), firstName: 'B' },
+    { id: 3, propertyId: 500, roomId: 600, status: 'confirmed', arrival: d(18), departure: d(20), firstName: 'C' },
+  ]);
+  const rec = recommend(db, 600, { days: 30, today: TODAY });
+  // Two free nights inside an event that asks for three: nobody could book them at 3, so they're a gap at 2.
+  for (const x of [d(11), d(12)]) assert.deepEqual([night(rec, x).gap, night(rec, x).minStay, night(rec, x).price], [2, 2, 270], x);
+  // Three free nights after it, with the usual minimum of 2: bookable as they are.
+  assert.deepEqual([night(rec, d(15)).gap, night(rec, d(15)).minStay], [null, 2]);
+  // The same answer when the page starts part-way through the gap.
+  assert.equal(night(recommend(db, 600, { start: d(12), days: 5, today: TODAY }), d(12)).gap, 2);
+});
+
+test('applying checks the minimum stay Beds24 ended up with, and sorts the nights before skipping booked ones', async () => {
+  const db = setup();
+  const cal = new FakeCal();
+  upsertBookings(db, [{ id: 1, propertyId: 500, roomId: 600, status: 'confirmed', arrival: d(3), departure: d(5) }]);
+  await syncCalendar(db, cal, TODAY, d(30));
+  const r = await applyNightly(db, cal, 600, [{ date: d(6), price: 100 }, { date: d(3), price: 100 }, { date: d(1), price: 100 }], { today: TODAY });
+  assert.equal(r.applied, 2, 'the booked night is left out whatever order the nights came in');
+  assert.deepEqual(cal.posts[0][0].calendar.map(c => c.from), [d(1), d(6)]);
+  // Beds24 takes the price but keeps its own minimum stay.
+  const post = cal.post.bind(cal);
+  cal.post = (path, body) => post(path, body.map(b => ({ ...b, calendar: b.calendar.map(({ minStay, ...c }) => c) })));
+  const r2 = await applyNightly(db, cal, 600, [{ date: d(8), price: 150, minStay: 3 }], { today: TODAY });
+  assert.deepEqual(r2.warnings, [`Beds24 shows a different minimum stay for 1 night (first: ${d(8)}).`]);
+});
+
+test('suggestions from history take the cleaning fee off imported Guesty stays when it is known', () => {
+  const db = setup();
+  const add = db.prepare(`INSERT INTO bookings(id,property_id,room_id,status,channel,arrival,departure,nights,price,source) VALUES(?,500,600,'confirmed','Airbnb',?,?,3,?,'guesty')`);
+  for (let m = 1; m <= 12; m++) add.run(-m, `2025-${String(m).padStart(2, '0')}-06`, `2025-${String(m).padStart(2, '0')}-09`, 180 * 3 + 120);   // $180 a night plus a $120 cleaning fee
+  const blind = suggestFromHistory(db, 600, TODAY);
+  assert.deepEqual([blind.base, blind.cleaningFee, blind.includesCleaning], [220, null, true], 'fee unknown: the figure is high by $40 a night, and says so');
+  setSetting(db, 'listing_cache_500', JSON.stringify({ id: 500, rooms: [{ id: 600, cleaningFee: 120 }] }));
+  const s = suggestFromHistory(db, 600, TODAY);
+  assert.deepEqual([s.base, s.adr, s.cleaningFee, s.includesCleaning], [180, 180, 120, false]);
+  assert.equal(suggestFromHistory(db, 600, TODAY, { cleaningFee: 60 }).base, 200, 'a fee can be passed in');
+});
+
+test('events need real calendar dates', () => {
+  const db = openDb(':memory:');
+  assert.throws(() => saveEvent(db, { name: 'X', start_date: '2027-02-30', end_date: '2027-02-31', pct: 10 }), /first and last night/);
+  assert.throws(() => saveEvent(db, { name: 'X', start_date: '2027-13-01', end_date: '2027-13-02', pct: 10 }), /first and last night/);
+});

@@ -78,10 +78,16 @@ function clean(f, v) {
 }
 // Beds24 may return a number as a string ("95.00"): numeric fields compare by value, text (a ZIP code) by spelling.
 const num = v => (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '') ? Number(v) : NaN);
-const same = (a, b, byValue = false) => (byValue && Number.isFinite(num(a)) && Number.isFinite(num(b)) ? num(a) === num(b)
-  : (a ?? '') === (b ?? '') || (a == null && b === '') || (b == null && a === ''));
+// Text compares as the form shows it: Beds24 may hold \r\n where a browser's text box always gives back \n, or a
+// number (a ZIP code) where the form has its digits.
+const shown = v => (v == null ? '' : String(v).replace(/\r\n/g, '\n'));
+const same = (a, b, byValue = false) => (byValue && Number.isFinite(num(a)) && Number.isFinite(num(b)) ? num(a) === num(b) : shown(a) === shown(b));
 // Beds24 doesn't return every field; a field that's blank both there and in the form isn't a change.
 const blank = v => v == null || v === '';
+// A choice field whose Beds24 value isn't one of the choices here (another property type, a time written 16:00:00):
+// the form sends it back as it was, or blank when it couldn't show it. Either way it's untouched, and a blank is
+// never pushed over it.
+const untouched = (f, edited, cur) => f.type === 'select' && !blank(cur) && !f.options.includes(String(cur)) && (blank(edited) || String(edited) === String(cur));
 
 /** Field-by-field differences, plus the Beds24 update that applies exactly those. Throws 400s for bad input. */
 export function diffListing(current, edited) {
@@ -89,6 +95,7 @@ export function diffListing(current, edited) {
   const add = (where, f, before, after) => changes.push({ where, field: f.key, label: f.label, before, after });
   for (const f of FIELDS.property) {
     if (!(f.key in (edited.property || {})) || (blank(edited.property[f.key]) && blank(current.property[f.key]))) continue;
+    if (untouched(f, edited.property[f.key], current.property[f.key])) continue;
     const v = clean(f, edited.property[f.key]);
     if (!same(v, current.property[f.key], numeric(f))) { body[f.key] = v; add('Property', f, current.property[f.key], v); }
   }

@@ -103,3 +103,37 @@ test('a number Beds24 returns as a string is not a change', async () => {
   edited.property.postcode = '2070';   // text stays text: a ZIP that lost its leading zero is a change
   assert.deepEqual(diffListing(cur, edited).changes.map(x => x.field), ['postcode']);
 });
+
+test('a choice Beds24 holds that the form can\'t show is never blanked by an unrelated save', async () => {
+  const db = openDb(':memory:');
+  upsertProperties(db, [{ id: 500, name: 'Laramie Retreat', roomTypes: [{ id: 600, name: 'Whole house' }] }]);
+  const c = new FakeProps();
+  Object.assign(c.p, { propertyType: 'holidayHome', checkInStart: '16:00:00', checkInEnd: 22 });
+  c.p.texts[0].propertyDescription = 'Line one.\r\nLine two.';
+  c.p.postcode = 82072;   // a number where the form has text
+  const cur = await fetchListing(c, 500);
+  // What an older page sends back untouched: '' for a select with no matching option, \n line endings from the text box.
+  const form = (show = v => '') => {
+    const e = structuredClone(cur);
+    for (const k of ['propertyType', 'checkInStart', 'checkInEnd']) e.property[k] = show(e.property[k]);
+    e.propertyText.propertyDescription = 'Line one.\nLine two.';
+    e.property.postcode = '82072';
+    return e;
+  };
+  assert.deepEqual(diffListing(cur, form()).changes, [], 'blanks for values the form could not show are not changes');
+  assert.deepEqual(diffListing(cur, form(String)).changes, [], 'nor are the same values sent back as they were (the page now offers them)');
+  const edited = form();
+  edited.propertyText.headline = 'Walk to War Memorial Stadium';
+  const r = await saveListing(db, c, 500, edited);
+  assert.deepEqual(c.posts[0], [{ id: 500, texts: [{ language: 'en', headline: 'Walk to War Memorial Stadium' }] }], 'only the headline is sent');
+  assert.deepEqual([r.applied, r.warnings], [1, []]);
+  assert.deepEqual([c.p.propertyType, c.p.checkInStart, c.p.checkInEnd], ['holidayHome', '16:00:00', 22]);
+  // Choosing a real option still works, and so does clearing one that was a known choice.
+  const pick = form(String);
+  pick.property.propertyType = 'house'; pick.property.checkInStart = '15:00';
+  assert.deepEqual(diffListing(cur, pick).changes.map(x => [x.field, x.before, x.after]), [['propertyType', 'holidayHome', 'house'], ['checkInStart', '16:00:00', '15:00']]);
+  const known = await fetchListing(new FakeProps(), 500);
+  const cleared = structuredClone(known); cleared.property.propertyType = '';
+  assert.deepEqual(diffListing(known, cleared).changes.map(x => [x.field, x.after]), [['propertyType', '']]);
+  assert.throws(() => diffListing(cur, { ...pick, property: { ...pick.property, propertyType: 'castle' } }), /valid property type/);
+});

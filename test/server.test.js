@@ -96,6 +96,56 @@ test('shuts down cleanly on SIGTERM', async () => {
   assert.equal(await s.exited, 0);
 });
 
+test('SIGTERM does not wait on a connection that was opened and never used', async () => {
+  const s = start({ DB_PATH: join(tmp(), 'db.sqlite') });
+  await s.ready;
+  // Browsers open spare connections ahead of time; one of those must not hold the shutdown for seconds.
+  const spare = connect(Number(new URL(s.url('/')).port), '127.0.0.1');
+  spare.on('error', () => {});
+  await new Promise(ok => spare.once('connect', ok));
+  assert.equal((await fetch(s.url('/healthz'))).status, 200);
+  const t0 = performance.now();
+  s.child.kill('SIGTERM');
+  assert.equal(await s.exited, 0);
+  assert.ok(performance.now() - t0 < 3000, `took ${Math.round(performance.now() - t0)} ms`);
+  spare.destroy();
+});
+
+test('Railway: the login guard counts visitors by X-Real-IP, not by a proxy hop they all share', async t => {
+  const s = start({ RAILWAY_PROJECT_ID: 'x', APP_PASSWORD: 'correct horse battery', RAILWAY_VOLUME_MOUNT_PATH: tmp() });
+  t.after(() => s.child.kill());
+  await s.ready;
+  // Every request arrives with the same last X-Forwarded-For hop (an internal proxy); X-Real-IP is the visitor.
+  const login = (password, realIp) => fetch(s.url('/api/login'), {
+    method: 'POST', headers: { ...JSON_H, 'x-forwarded-for': `${realIp.split(',')[0]}, 100.64.0.2`, 'x-real-ip': realIp }, body: JSON.stringify({ password }) });
+  for (let i = 0; i < 10; i++) assert.equal((await login('nope', '203.0.113.9')).status, 401);
+  assert.equal((await login('correct horse battery', '203.0.113.9')).status, 429, 'the guesser is stopped');
+  assert.equal((await login('correct horse battery', '198.51.100.7')).status, 200, 'the owner, elsewhere, is not');
+  // A value the visitor sends along arrives in front of the edge's own; only the last one counts.
+  for (let i = 0; i < 10; i++) assert.equal((await login('nope', `9.9.9.${i}, 203.0.113.50`)).status, 401);
+  assert.equal((await login('correct horse battery', '8.8.8.8, 203.0.113.50')).status, 429, 'claiming other addresses buys no extra attempts');
+});
+
+test('the bookings list says when it was cut off at 500', async t => {
+  const { openDb } = await import('../server/db.js');
+  const path = join(tmp(), 'db.sqlite');
+  const db = openDb(path);
+  db.exec("INSERT INTO properties(id,name) VALUES(1,'House'); INSERT INTO rooms(id,property_id,name) VALUES(10,1,'House')");
+  const add = db.prepare("INSERT INTO bookings(id,property_id,room_id,status,channel,arrival,departure,nights) VALUES(?,1,10,?,'Airbnb','2026-01-01','2026-01-02',1)");
+  for (let i = 1; i <= 501; i++) add.run(i, i > 499 ? 'cancelled' : 'confirmed');
+  db.close();
+  const s = start({ APP_PASSWORD: 'pw', DB_PATH: path });
+  t.after(() => s.child.kill());
+  await s.ready;
+  const sid = (await fetch(s.url('/api/login'), { method: 'POST', headers: JSON_H, body: '{"password":"pw"}' })).headers.get('set-cookie').split(';')[0];
+  const all = await fetch(s.url('/api/bookings'), { headers: { cookie: sid } });
+  assert.equal(all.headers.get('x-truncated'), '1');
+  assert.equal((await all.json()).length, 500);
+  const some = await fetch(s.url('/api/bookings?status=confirmed'), { headers: { cookie: sid } });
+  assert.equal(some.headers.get('x-truncated'), null);
+  assert.equal((await some.json()).length, 499);
+});
+
 function fakeBeds24() {
   const srv = createServer((req, res) => {
     const u = new URL(req.url, 'http://x');
@@ -176,6 +226,9 @@ test('Guesty import endpoints: preview, import, bad file, remove', async t => {
   const status = await (await fetch(s.url('/api/status'), { headers: { cookie: sid } })).json();
   assert.equal(status.guestyImported, 1);
   assert.equal(status.empty, false);
+  const get = async p => (await fetch(s.url(p), { headers: { cookie: sid } })).json();
+  assert.equal((await get('/api/properties')).length, 1, 'the history sits in a placeholder property');
+  assert.deepEqual((await get('/api/automations')).properties, [], 'which is not a place to send guest messages for');
 
   assert.deepEqual((await call('/api/import/guesty/remove', {})).json, { removed: 1 });
   const big = await call('/api/import/guesty/preview', { csv: 'x'.repeat(31e6) });
@@ -255,6 +308,38 @@ test('Rates: prices load from Beds24, preview, save, and show in the change log'
   assert.equal(after.changes[0].summary, 'Price $225 · Min stay 3 nights');
 
   assert.equal((await call('/api/rates/preview', { ...body, from: d(-3) })).status, 400);
+});
+
+test('Rate guard over HTTP: status on the Pricing page, nights beyond the first year priced, raise and leave', async t => {
+  const { call, posts } = await connectedApp(t, ['all:bookings', 'all:inventory', 'read:properties']);
+  assert.equal((await call('/api/pricing/settings', { roomId: 600, base: 400 })).status, 200);
+  assert.equal((await call('/api/sync', {})).status, 200);
+  const P = (await call('/api/pricing?roomId=600')).json;
+  assert.equal(P.guard.on, true);
+  assert.ok(P.guard.through, 'the guard has run and knows how far it has looked');
+  assert.ok(posts.length >= 1, 'nights beyond the first year were priced straight away');
+  assert.ok(posts.flat().every(r => r.roomId === 600 && r.calendar.every(c => c.price1 >= 180)), 'never lowered');
+
+  assert.equal((await call('/api/pricing/guard', { roomId: 600, action: 'sideways' })).status, 400);
+  assert.equal((await call('/api/pricing/guard', { roomId: 999, action: 'raise' })).status, 400);
+  const before = posts.length;
+  const raised = await call('/api/pricing/guard', { roomId: 600, action: 'raise' });
+  assert.equal(raised.status, 200, JSON.stringify(raised.json));
+  if (P.guard.review?.length) assert.ok(posts.length > before, 'the listed nights went to Beds24');
+  assert.equal((await call('/api/pricing/guard', { roomId: 600, action: 'dismiss' })).status, 200);
+  assert.deepEqual((await call('/api/pricing?roomId=600')).json.guard.review, []);
+  assert.deepEqual((await call('/api/summary')).json.rateGuard, []);
+});
+
+test('Rate guard over HTTP: a read-only invite code is refused with the reason', async t => {
+  const { call, posts } = await connectedApp(t, ['read:bookings', 'read:inventory']);
+  await call('/api/pricing/settings', { roomId: 600, base: 400 });
+  await call('/api/sync', {});
+  const r = await call('/api/pricing/guard', { roomId: 600, action: 'raise' });
+  assert.equal(r.status, 403);
+  assert.match(r.json.error, /write access to Inventory/);
+  assert.equal(posts.length, 0);
+  assert.match((await call('/api/summary')).json.rateGuard[0].title, /./, 'the dashboard says the guard could not act');
 });
 
 test('Rates: a read-only invite code can view but not save', async t => {
@@ -397,7 +482,8 @@ function fakeBeds24Messages() {
       if (req.method === 'PATCH') { for (const m of msgs) if (u.searchParams.getAll('bookingId').map(Number).includes(m.bookingId)) m.read = true; return send(200, {}); }
     }
     if (u.pathname.endsWith('/bookings')) return send(200, { data: [{ id: 10, propertyId: 500, roomId: 600, status: 'confirmed', channel: 'airbnb',
-      arrival: new Date(Date.now() + 3 * 86400e3).toISOString().slice(0, 10), departure: new Date(Date.now() + 6 * 86400e3).toISOString().slice(0, 10), firstName: 'Jordan' }], pages: {} });
+      arrival: new Date(Date.now() + 3 * 86400e3).toISOString().slice(0, 10), departure: new Date(Date.now() + 6 * 86400e3).toISOString().slice(0, 10), firstName: 'Jordan',
+      bookingTime: new Date(Date.now() - 600e3).toISOString() }], pages: {} });   // made ten minutes ago
     if (u.pathname.endsWith('/inventory/rooms/calendar')) return send(200, { data: [], pages: {} });
     send(404, { error: 'nope' });
   });
@@ -485,8 +571,8 @@ test('Automations: a due message for a newly synced booking is sent through Beds
   const list = (await call('/api/automations')).json;
   assert.equal(list.automations.length, 8);
   assert.equal((await call('/api/automations', { name: 'x', body: '', anchor: 'booked' })).status, 400);
-  // Due 4 days before arrival, i.e. already in the past for this booking: it's sent only because the booking
-  // first appears after the automation was switched on (a last-minute booking).
+  // Due 4 days before arrival, i.e. already in the past for this booking: it's sent only because the booking was
+  // just made and first appears after the automation was switched on (a last-minute booking).
   const { json: { id } } = await call('/api/automations', { name: 'Hello', anchor: 'arrival', offset_days: -4, at_time: '00:00', body: 'Hi {guest_first_name}, see you soon at {property_name}!' });
   await call('/api/automations/enable', { id, enabled: true });
   assert.equal((await call('/api/connect', { inviteCode: 'abc' })).status, 200);   // first sync runs automations
@@ -502,6 +588,49 @@ test('Automations: a due message for a newly synced booking is sent through Beds
   assert.deepEqual(pv.json.missing, ['door_code', 'wifi_password']);
   assert.equal((await call('/api/property-vars', { propertyId: 500, vars: { wifi_password: 'pokes' } })).status, 200);
   assert.deepEqual((await call('/api/automations/preview', { body: 'Wi-Fi {wifi_password}', bookingId: 10 })).json, { text: 'Wi-Fi pokes', missing: [] });
+});
+
+test('Direct bookings over HTTP: no Beds24 send, the message to send by hand needs attention until marked sent', async t => {
+  const { openDb, setSetting } = await import('../server/db.js');
+  const { upsertProperties, upsertBookings } = await import('../server/sync.js');
+  const path = join(tmp(), 'db.sqlite');
+  const db = openDb(path);
+  upsertProperties(db, [{ id: 500, name: 'Laramie Retreat', roomTypes: [{ id: 600, name: 'Whole house', qty: 1 }] }]);
+  const day = n => new Date(Date.now() + n * 86400e3).toISOString().slice(0, 10);
+  upsertBookings(db, [{ id: 20, propertyId: 500, roomId: 600, status: 'confirmed', channel: 'bookingpage', arrival: day(2), departure: day(5), firstName: 'Dee', lastName: 'Direct', email: 'dee@example.com', phone: '+1 307 555 0101' }]);
+  db.exec(`INSERT INTO automations(id,name,anchor,body,enabled) VALUES(1,'Booking confirmation','booked','Hi {guest_first_name}',1);
+    INSERT INTO automation_sends(automation_id,booking_id,key,status,error,body,scheduled_at,updated_at) VALUES(1,20,'','manual','Beds24 can''t deliver messages for direct bookings','Hi Dee','${new Date().toISOString()}','${new Date().toISOString()}');
+    INSERT INTO messages(id,booking_id,source,body,time) VALUES(1,20,'guest','Hello from your site','${new Date().toISOString()}')`);
+  setSetting(db, 'beds24_refresh_token', 'r');   // connected, to a Beds24 that is not there: nothing may be sent to it anyway
+  db.close();
+  const s = start({ APP_PASSWORD: 'pw', DB_PATH: path, BEDS24_BASE: 'http://127.0.0.1:1' });
+  t.after(() => s.child.kill());
+  await s.ready;
+  const sid = (await fetch(s.url('/api/login'), { method: 'POST', headers: JSON_H, body: '{"password":"pw"}' })).headers.get('set-cookie').split(';')[0];
+  const call = (p, body) => fetch(s.url(p), { method: body ? 'POST' : 'GET', headers: { cookie: sid, ...JSON_H }, body: body && JSON.stringify(body) })
+    .then(async r => ({ status: r.status, json: await r.json() }));
+
+  const th = (await call('/api/inbox/thread?booking=20')).json;
+  assert.deepEqual([th.canMessage, th.canReply], [false, true]);
+  assert.equal((await call('/api/inbox')).json.conversations[0].canMessage, false);
+  assert.deepEqual([th.byHand.email, th.byHand.phone], ['dee@example.com', '+1 307 555 0101'], 'how to reach the guest');
+  assert.deepEqual(th.byHand.messages.map(m => [m.automation_id, m.key, m.automation, m.body]), [[1, '', 'Booking confirmation', 'Hi Dee']]);
+  const refused = await call('/api/inbox/send', { bookingId: 20, message: 'Hi Dee' });
+  assert.equal(refused.status, 400);
+  assert.equal(refused.json.error, 'Beds24 can\'t deliver messages for direct bookings. Email or text the guest instead.');
+
+  const [issue] = (await call('/api/summary')).json.automationIssues;
+  assert.deepEqual([issue.status, issue.automation_id, issue.booking_id, issue.key, issue.automation, issue.guest_name, issue.body, issue.email, issue.phone],
+    ['manual', 1, 20, '', 'Booking confirmation', 'Dee Direct', 'Hi Dee', 'dee@example.com', '+1 307 555 0101']);
+  const h = (await call('/api/automations')).json.history[0];
+  assert.deepEqual([h.status, h.booking_id, h.body, h.email, h.phone], ['manual', 20, 'Hi Dee', 'dee@example.com', '+1 307 555 0101']);
+  assert.equal((await fetch(s.url('/api/automations/manual-sent'), { method: 'POST', headers: JSON_H, body: '{"automationId":1,"bookingId":20,"key":""}' })).status, 401, 'owner only');
+  assert.equal((await call('/api/automations/manual-sent', {})).status, 400);
+  assert.equal((await call('/api/automations/manual-sent', { automationId: 1, bookingId: 20, key: 'other' })).status, 400);
+  assert.deepEqual((await call('/api/automations/manual-sent', { automationId: 1, bookingId: 20, key: '' })).json, { ok: true });
+  assert.deepEqual((await call('/api/summary')).json.automationIssues, []);
+  assert.equal((await call('/api/automations')).json.history[0].status, 'sent_manual');
+  assert.deepEqual((await call('/api/inbox/thread?booking=20')).json.byHand.messages, [], 'nothing left to send, the contact details stay');
 });
 
 function fakeBeds24Listing(scopes) {
@@ -730,6 +859,9 @@ test('Direct booking site: hidden until switched on, preview for the owner, live
   const byDomain = await fetch(s.url('/'), { headers: { 'x-forwarded-host': 'book.example.com' } });
   assert.match(await byDomain.text(), /Best price here/, 'the custom domain opens the site');
   assert.match(await (await fetch(s.url('/'))).text(), /STR Dashboard/, 'the app itself is unchanged on its own address');
+  const linksWork = async host => (await (await fetch(s.url('/api/notify'), { headers: { cookie: sid, 'x-forwarded-host': host } })).json()).linksWork;
+  assert.equal(await linksWork('book.example.com'), false, 'the booking site\'s domain is not remembered as the dashboard\'s address');
+  assert.equal(await linksWork('dash.example.com'), true);
 });
 
 test('Guidebook over HTTP: private link, online check-in for direct guests, ID only for the signed-in owner', async t => {
@@ -761,6 +893,13 @@ test('Guidebook over HTTP: private link, online check-in for direct guests, ID o
     assert.equal((await fetch(s.url(`/api/guide/id?booking=${direct.id}`))).status, 401, 'IDs are never public');
     const id = await fetch(s.url(`/api/guide/id?booking=${direct.id}`), { headers: { cookie: sid } });
     assert.equal(id.headers.get('content-type'), 'image/png');
+    // The link can't be used to pour uploads into the server: a handful of tries per booking, then a wait.
+    const again = () => fetch(s.url(path + '/checkin'), { method: 'POST', body: JSON.stringify({ name: 'Dee Direct', agree: true, idDataUrl: 'data:image/png;base64,AAAA' }) });
+    for (let i = 0; i < 6; i++) assert.equal((await again()).status, 400, 'already checked in');
+    const limited = await again();
+    assert.equal(limited.status, 429);
+    assert.match((await limited.json()).error, /Too many tries/);
+    assert.equal((await fetch(s.url(path))).status, 200, 'the guidebook itself still opens');
   }
   const vars = await call(`/api/inbox/thread?booking=${direct.id}`);
   assert.equal(vars.status, 200);
@@ -768,7 +907,8 @@ test('Guidebook over HTTP: private link, online check-in for direct guests, ID o
 });
 
 test('Money over HTTP: profit and loss, expenses with receipts (owner only), payouts, tax', async t => {
-  const s = start({ APP_PASSWORD: 'pw', DB_PATH: join(tmp(), 'db.sqlite') });
+  const dbPath = join(tmp(), 'db.sqlite');
+  const s = start({ APP_PASSWORD: 'pw', DB_PATH: dbPath });
   t.after(() => s.child.kill());
   await s.ready;
   const sid = (await fetch(s.url('/api/login'), { method: 'POST', headers: JSON_H, body: '{"password":"pw"}' })).headers.get('set-cookie').split(';')[0];
@@ -784,7 +924,21 @@ test('Money over HTTP: profit and loss, expenses with receipts (owner only), pay
   const after = (await call(`/api/money?year=${year}`)).json;
   assert.equal(after.pnl.months[0].expenses - before.pnl.months[0].expenses, 120.5);
   assert.equal((await fetch(s.url(`/api/money/receipt?id=${add.json.id}`))).status, 401, 'receipts are never public');
-  assert.equal((await fetch(s.url(`/api/money/receipt?id=${add.json.id}`), { headers: { cookie: sid } })).headers.get('content-type'), 'image/png');
+  const receipt = () => fetch(s.url(`/api/money/receipt?id=${add.json.id}`), { headers: { cookie: sid } });
+  const shown = await receipt();
+  assert.equal(shown.headers.get('content-type'), 'image/png');
+  assert.equal(shown.headers.get('content-disposition'), 'inline');
+  assert.match(shown.headers.get('content-security-policy'), /^sandbox;/, 'a stored upload can never act as a page of the app');
+  assert.equal(shown.headers.get('x-content-type-options'), 'nosniff');
+  // Should a row ever hold a type the upload form refuses (a restored or hand-edited database), it downloads.
+  const { DatabaseSync } = await import('node:sqlite');
+  const raw = new DatabaseSync(dbPath);
+  raw.prepare("UPDATE expenses SET receipt_mime = 'image/svg+xml', receipt_data = ? WHERE id = ?").run(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>'), add.json.id);
+  raw.close();
+  const odd = await receipt();
+  assert.equal(odd.headers.get('content-type'), 'application/octet-stream');
+  assert.equal(odd.headers.get('content-disposition'), 'attachment');
+  assert.match(odd.headers.get('content-security-policy'), /^sandbox;/);
   const p = after.payouts[0];
   assert.ok(p, 'demo checkouts in the last 90 days');
   assert.equal((await call('/api/money/payout', { bookingId: p.id, amount: p.expected })).status, 200);

@@ -8,15 +8,16 @@ import { Beds24Client } from './beds24.js';
 import { syncBeds24, iso } from './sync.js';
 import { summary, calendar } from './stats.js';
 import { loadDemo, clearDemo } from './demo.js';
-import { readGuestyExport, importGuesty, dedupeImported, removeGuestyImport } from './guesty.js';
+import { readGuestyExport, importGuesty, dedupeImported, removeGuestyImport, forgetStaleSeparate } from './guesty.js';
 import { syncCalendar, readDays, planChanges, applyChanges, recentChanges } from './rates.js';
 import { SeamClient } from './seam.js';
+import { rateGuard, guardStatus, guardNotices, fixReview, dismissReview } from './rateguard.js';
 import { feedToken, icsForRoom, turnovers } from './cleaning.js';
 import { FIELDS as LISTING_FIELDS, fetchListing, diffListing, saveListing, listingLog } from './listing.js';
 import { analytics } from './analytics.js';
 import { CATEGORIES, CHANNELS, moneySettings, saveMoneySettings, saveExpense, deleteExpense, receiptOf, listExpenses, pnl, payouts, markPayout, taxReport } from './money.js';
-import { guideSettings, saveGuide, guideFor, renderGuide, bookingForToken, saveCheckin, checkinId, pruneCheckins, regenerateLinks, guideOverview } from './guide.js';
-import { siteSettings, saveSite, siteFor, listPhotos, addPhoto, updatePhotos, importBeds24Photos, photo, availability, renderSite, renderTerms } from './site.js';
+import { guideSettings, saveGuide, guideFor, renderGuide, bookingForToken, saveCheckin, checkinId, pruneCheckins, regenerateLinks, guideOverview, checkinAllowed } from './guide.js';
+import { siteSettings, saveSite, siteFor, listPhotos, addPhoto, updatePhotos, importBeds24Photos, photo, availability, renderSite, renderTerms, applyPreset, PRESET_NAME } from './site.js';
 import {
   ROLES as HA_ROLES, haConfigured, haClient, connectHA, disconnectHA, discover, saveEntities, saveHASettings, pollHA, runClimate, homeStatus, homeBrief,
   stayList, stayRecord,
@@ -30,7 +31,7 @@ import { scoutStatus, saveScoutSettings, scanEvents, listSuggestions, addSuggest
 import { aiStatus, saveKey, saveAiSettings, cacheListing, draftReply, writeListing, reviewPricing, askData } from './ai.js';
 import {
   seedAutomations, listAutomations, saveAutomation, setEnabled, deleteAutomation, describe, runAutomations, upcoming,
-  skipSend, history, previewFor,
+  skipSend, history, previewFor, automationIssues, markManualSent,
 } from './automations.js';
 import {
   pricingSettings, savePricingSettings, seedEvents, listEvents, saveEvent, deleteEvent, recommend, pendingChanges,
@@ -89,11 +90,18 @@ function validSession(tok = '') {
   return true;
 }
 const cookie = req => Object.fromEntries((req.headers.cookie || '').split(';').map(c => c.trim().split('=')).filter(p => p[0]));
-// The client's address as seen by the proxy in front of the app (Railway adds it as the LAST X-Forwarded-For
-// entry). Earlier entries, and X-Real-IP, can be set by the client, so they can't be trusted for the login guard.
+// The visitor's address, for the login guard. A header is only believed when a proxy we can trust wrote it:
+// - On Railway every request comes through its edge, which sets X-Real-IP to the visitor's address (the header its
+//   docs name for this). The last value is taken, so one the visitor sent along can't win.
+// - Elsewhere, the last X-Forwarded-For entry (the one the nearest proxy added), and only when the connection comes
+//   from this machine or a private network, i.e. from a proxy. A visitor connecting directly from the internet could
+//   put anything in these headers and get a fresh set of attempts each time, so there the connection's address counts.
+const lastOf = v => String(v || '').split(',').map(h => h.trim()).filter(Boolean).at(-1);
+const PRIVATE_PEER = /^(::ffff:)?(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)|^::1$|^f[cd][0-9a-f]{2}:|^fe[89ab][0-9a-f]:/i;
 const clientIp = req => {
-  const hops = String(req.headers['x-forwarded-for'] || '').split(',').map(h => h.trim()).filter(Boolean);
-  return (hops.at(-1) || req.socket.remoteAddress || '').slice(0, 64);
+  const peer = req.socket.remoteAddress || '', h = req.headers;
+  const said = ON_RAILWAY ? lastOf(h['x-real-ip']) || lastOf(h['x-forwarded-for']) : PRIVATE_PEER.test(peer) ? lastOf(h['x-forwarded-for']) : '';
+  return (said || peer).slice(0, 64);
 };
 
 // Brute-force guard: 10 failed logins per address per 15 minutes is a hard stop. Failures from everywhere together
@@ -118,18 +126,24 @@ function recordFailure(ip) {
 }
 
 let syncing = false;
-async function runSync() {
+async function runSync(opts) {
   if (syncing || !beds24.connected) return null;
   syncing = true;
   try {
-    const r = await syncBeds24(db, beds24);
+    forgetStaleSeparate(db);   // before the first sync brings Beds24's rooms in
+    const r = await syncBeds24(db, beds24, opts);
     dedupeImported(db);
+    try { if (getSetting(db, 'demo') !== '1') applyPreset(db); } catch (e) { console.error('built-in listing failed:', e.message); }
     try { recordSignals(db); } catch (e) { console.error('demand signals failed:', e.message); }
     if (beds24.scopes === null) await beds24.refreshScopes().catch(() => {});
     // Prices are a separate permission in Beds24; a read-only or bookings-only code shouldn't fail the whole sync.
+    let calendarError = null;
     try { await syncCalendar(db, beds24); setSetting(db, 'calendar_error', null); }
-    catch (e) { setSetting(db, 'calendar_error', e.message); }
+    catch (e) { calendarError = e.message; setSetting(db, 'calendar_error', e.message); }
     await runDoorCodes().catch(() => {});
+    // Nights that have newly come into the booking window get a price before anything else can sell them.
+    try { await rateGuard(db, beds24, localToday(doorSettings(db).tz), { calendarError }); }
+    catch (e) { console.error(e.message); }
     try { await autoPrice(db, beds24, localToday(doorSettings(db).tz)); setSetting(db, 'pricing_error', null); }
     catch (e) { setSetting(db, 'pricing_error', e.message); }
     try { await syncMessages(db, beds24); setSetting(db, 'messages_error', null); }
@@ -213,7 +227,8 @@ function checkEntries(entries) {
 // The app's own address, remembered from the browser so notifications can link back to it (Railway also provides it).
 function rememberOrigin(req) {
   const host = req.headers['x-forwarded-host'] || req.headers.host;
-  if (!host || /^(localhost|127\.|\[::1\])/.test(host)) return null;
+  // The booking site's own domain is not the dashboard's address: its front page is the public site.
+  if (!host || /^(localhost|127\.|\[::1\])/.test(host) || siteFor(db, { host })) return null;
   const origin = `${req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http'}://${host}`;
   if (getSetting(db, 'app_origin') !== origin) setSetting(db, 'app_origin', origin);
   return origin;
@@ -249,6 +264,16 @@ function dateParam(q, k) {
   return v;
 }
 const SYNC_BUSY = { error: 'A sync is already running. Try again in a minute.' };
+// Stored uploads (receipts, guests' ID photos). The upload forms only accept photos and PDFs, and only those open in
+// the browser; whatever else a row might hold downloads instead, so nothing uploaded can run as a page of this site.
+// Photos are sandboxed as well. (PDFs are not: a browser's built-in PDF viewer may refuse to open a sandboxed one.)
+function sendUpload(res, mime, data) {
+  const photo = /^image\/(jpeg|png|webp)$/.test(mime || ''), pdf = mime === 'application/pdf';
+  res.writeHead(200, { 'content-type': photo || pdf ? mime : 'application/octet-stream', 'cache-control': 'private, no-store',
+    'content-disposition': photo || pdf ? 'inline' : 'attachment',
+    ...(!pdf && { 'content-security-policy': 'sandbox; default-src \'none\'; img-src \'self\'; style-src \'unsafe-inline\'' }) });
+  res.end(data);
+}
 // The page's own requests always say they're JSON and come from this host. A browser sends a cross-site request
 // without asking first only as a "simple" one (never JSON), and always with the page's Origin.
 const sameHost = (origin, req) => {
@@ -319,7 +344,7 @@ async function api(req, res, url) {
     case 'POST /api/sync':
       if (!beds24.connected) return send(res, 400, { error: 'Not connected to Beds24' });
       if (syncing) return send(res, 409, SYNC_BUSY);
-      return send(res, 200, await runSync());
+      return send(res, 200, await runSync({ check: true }));   // asked for by the owner: look for deleted bookings now too
     case 'POST /api/demo':
       if (beds24.connected) return send(res, 400, { error: 'Demo data can\'t be loaded while connected to Beds24.' });
       return send(res, 200, loadDemo(db));
@@ -374,11 +399,22 @@ async function api(req, res, url) {
         suggestions: listSuggestions(db, { today }), scout: scoutStatus(db),
         canWrite: beds24.connected && beds24.canWriteInventory !== false, connected: beds24.connected,
         lastAuto: getSetting(db, `pricing_auto_${room.id}`), error: getSetting(db, 'pricing_error'),
+        guard: guardStatus(db, room.id, today),
       });
     }
     case 'POST /api/pricing/settings': {
       const b = await readJson(req);
       return send(res, 200, savePricingSettings(db, Number(b.roomId), b));
+    }
+    case 'POST /api/pricing/guard': {
+      const { roomId, action } = await readJson(req);
+      const today = localToday(doorSettings(db).tz);
+      if (!db.prepare('SELECT 1 FROM rooms WHERE id = ? AND id > 0').get(Number(roomId))) return send(res, 400, { error: 'Choose a room that exists in Beds24.' });
+      if (action === 'dismiss') return send(res, 200, dismissReview(db, Number(roomId), today));
+      if (action !== 'raise') return send(res, 400, { error: 'Choose to raise the nights or leave them.' });
+      if (!beds24.connected) return send(res, 400, { error: 'Connect Beds24 first.' });
+      if (beds24.canWriteInventory === false) return send(res, 403, { error: 'Your Beds24 invite code can\'t change prices. Create one with write access to Inventory and paste it in Settings.' });
+      return send(res, 200, await fixReview(db, beds24, Number(roomId), today));
     }
     case 'POST /api/pricing/suggest': {
       const { roomId } = await readJson(req);
@@ -420,7 +456,7 @@ async function api(req, res, url) {
     }
     case 'POST /api/cleaning/regenerate': feedToken(db, true); return send(res, 200, { ok: true });
     case 'GET /api/automations': {
-      const props = db.prepare('SELECT id, name FROM properties ORDER BY name').all();
+      const props = db.prepare('SELECT id, name FROM properties WHERE id > 0 ORDER BY name').all();   // not the Guesty-history placeholders
       const soon = db.prepare(`SELECT id, guest_name, arrival, departure, channel FROM bookings WHERE source = 'beds24' AND id > 0
         AND status IN ('confirmed','new') AND departure >= ? ORDER BY arrival LIMIT 30`).all(localToday(doorSettings(db).tz));
       return send(res, 200, {
@@ -436,6 +472,12 @@ async function api(req, res, url) {
       const { automationId, bookingId } = await readJson(req);
       if (!Number(automationId) || !Number(bookingId)) return send(res, 400, { error: 'automationId and bookingId are required.' });
       skipSend(db, Number(automationId), Number(bookingId)); return send(res, 200, { ok: true });
+    }
+    case 'POST /api/automations/manual-sent': {
+      // The owner emailed or texted a message Beds24 couldn't deliver (a direct booking): it stops asking for attention.
+      const { automationId, bookingId, key } = await readJson(req);
+      if (!Number(automationId) || !Number(bookingId)) return send(res, 400, { error: 'automationId and bookingId are required.' });
+      markManualSent(db, Number(automationId), Number(bookingId), typeof key === 'string' ? key : ''); return send(res, 200, { ok: true });
     }
     case 'POST /api/automations/preview': { const { body, bookingId } = await readJson(req); return send(res, 200, previewFor(db, body, Number(bookingId))); }
     case 'POST /api/automations/run': return send(res, 200, (await runAutomationsSafely()) || { skipped: true });
@@ -481,10 +523,18 @@ async function api(req, res, url) {
       const pid = props.some(p => p.id === Number(q.property)) ? Number(q.property) : props[0]?.id;
       if (!pid) return send(res, 200, { properties: props });
       const s = siteSettings(db, pid), origin = appOrigin(db) || rememberOrigin(req) || '';
-      return send(res, 200, { properties: props, site: s, photos: listPhotos(db, pid), url: `${origin}/stay/${s.slug}`, connected: beds24.connected,
+      return send(res, 200, { properties: props, site: s, photos: listPhotos(db, pid), url: `${origin}/stay/${s.slug}`, connected: beds24.connected, builtIn: PRESET_NAME,
         openNights: availability(db, pid, { days: 90 }).filter(n => n.open).length });
     }
-    case 'POST /api/site': { const b = await readJson(req); return send(res, 200, { site: saveSite(db, Number(b.propertyId), b) }); }
+    case 'POST /api/site': {
+      const b = await readJson(req);
+      // The site's own domain must be a different one from the dashboard's, or the dashboard's front page would turn into the booking site.
+      const own = [req.headers['x-forwarded-host'], req.headers.host, (appOrigin(db) || '').replace(/^https?:\/\//, '')].filter(Boolean).map(h => String(h).toLowerCase().replace(/:\d+$/, ''));
+      const asked = String(b.domain || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+      if (asked && own.includes(asked)) return send(res, 400, { error: 'That is this dashboard\'s own address. Use a separate domain (like book.example.com) for the booking site.' });
+      return send(res, 200, { site: saveSite(db, Number(b.propertyId), b) });
+    }
+    case 'POST /api/site/preset': { const b = await readJson(req); return send(res, 200, applyPreset(db, { propertyId: Number(b.propertyId) })); }
     case 'POST /api/site/photos': {
       const b = await readJson(req, 6e6);
       return send(res, 200, { id: addPhoto(db, Number(b.propertyId), { dataUrl: b.dataUrl, caption: b.caption }) });
@@ -509,8 +559,7 @@ async function api(req, res, url) {
     case 'GET /api/money/receipt': {
       const r = receiptOf(db, Number(q.id));
       if (!r) return send(res, 404, { error: 'No receipt.' });
-      res.writeHead(200, { 'content-type': r.receipt_mime, 'cache-control': 'private, no-store', 'content-disposition': 'inline' });
-      return res.end(r.receipt_data);
+      return sendUpload(res, r.receipt_mime, r.receipt_data);
     }
     case 'POST /api/money/payout': { const b = await readJson(req); return send(res, 200, { payout: markPayout(db, Number(b.bookingId), b) }); }
     case 'GET /api/guide': {
@@ -525,8 +574,7 @@ async function api(req, res, url) {
     case 'GET /api/guide/id': {
       const id = checkinId(db, Number(q.booking));
       if (!id) return send(res, 404, { error: 'No ID on file for this booking.' });
-      res.writeHead(200, { 'content-type': id.id_mime, 'cache-control': 'no-store', 'content-disposition': 'inline' });
-      return res.end(id.id_data);
+      return sendUpload(res, id.id_mime, id.id_data);
     }
     case 'GET /api/home': {
       const h = homeStatus(db);
@@ -586,7 +634,17 @@ async function api(req, res, url) {
     case 'GET /api/inbox':
       return send(res, 200, { conversations: conversations(db, { filter: q.filter, q: q.q || '' }), unread: unreadCount(db),
         error: getSetting(db, 'messages_error'), connected: beds24.connected });
-    case 'GET /api/inbox/thread': return send(res, 200, thread(db, Number(q.booking)));
+    case 'GET /api/inbox/thread': {
+      const th = thread(db, Number(q.booking));
+      // A guest Beds24 can't message (a direct booking): how to reach them, and the automated messages that are
+      // waiting for the owner to send.
+      if (th.booking && th.canReply && !th.canMessage) {
+        th.byHand = { ...db.prepare('SELECT email, phone FROM bookings WHERE id = ?').get(th.bookingId),
+          messages: db.prepare(`SELECT s.automation_id, s.key, s.body, s.scheduled_at, a.name automation FROM automation_sends s
+            JOIN automations a ON a.id = s.automation_id WHERE s.booking_id = ? AND s.status = 'manual' ORDER BY s.scheduled_at`).all(th.bookingId) };
+      }
+      return send(res, 200, th);
+    }
     case 'POST /api/inbox/refresh': {
       // Polled every minute while the inbox is open; never hit Beds24 more than twice a minute.
       const last = Number(getSetting(db, 'messages_poll') || 0);
@@ -703,11 +761,10 @@ async function api(req, res, url) {
     case 'GET /api/summary': {
       const sum = summary(db, localToday(doorSettings(db).tz), prop);
       sum.home = homeBrief(db);
-      // Automated messages that failed recently, or are stuck waiting past their send time, need a look.
-      sum.automationIssues = db.prepare(`SELECT s.status, s.error, a.name automation, b.guest_name FROM automation_sends s
-        JOIN automations a ON a.id = s.automation_id LEFT JOIN bookings b ON b.id = s.booking_id
-        WHERE (s.status = 'failed' AND s.updated_at >= ?) OR (s.status = 'waiting' AND s.scheduled_at <= ?)
-        ORDER BY s.updated_at DESC LIMIT 5`).all(new Date(Date.now() - 7 * 86400e3).toISOString(), new Date(Date.now() - 3600e3).toISOString());
+      // Automated messages to send by hand, that failed recently, or are stuck waiting past their send time, need a look.
+      sum.automationIssues = automationIssues(db);
+      // Nights the rate guard couldn't price, or that sit below their year-earlier rate.
+      if (beds24.connected) sum.rateGuard = guardNotices(db, sum.today).filter(n => n.dashboard);
       if (doorSettings(db).auto) {
         sum.doors = doorCodesFor(db, [...sum.arrivals, ...sum.inHouse, ...sum.upcoming].map(b => b.id));
         // Guests in the house or arriving within 3 days without a working code on every lock (or no lock at all).
@@ -731,16 +788,21 @@ async function api(req, res, url) {
         where.push('(b.guest_name LIKE ? OR b.email LIKE ? OR b.channel_ref LIKE ? OR CAST(b.id AS TEXT) = ?)');
         args.push(`%${q.q}%`, `%${q.q}%`, `%${q.q}%`, q.q);
       }
-      return send(res, 200, db.prepare(
+      // The newest 500. When there are more, the X-Truncated header says so (the body stays a plain list).
+      const rows = db.prepare(
         `SELECT b.*, r.name room_name, p.name property_name FROM bookings b
          LEFT JOIN rooms r ON r.id=b.room_id LEFT JOIN properties p ON p.id=b.property_id
-         ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY b.arrival DESC LIMIT 500`).all(...args));
+         ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY b.arrival DESC LIMIT 501`).all(...args);
+      if (rows.length > 500) res.setHeader('x-truncated', '1');
+      return send(res, 200, rows.slice(0, 500));
     }
   }
   send(res, 404, { error: 'Not found' });
 }
 
+let inFlight = 0;   // requests being answered right now, so a shutdown can let them finish
 const server = createServer(async (req, res) => {
+  inFlight++; res.once('close', () => inFlight--);
   // A malformed request target (e.g. "//a:b") makes URL throw; that must be a 400, not an unhandled rejection.
   let url;
   try { url = new URL(req.url, 'http://x'); } catch { res.writeHead(400, { 'content-type': 'text/plain' }); return res.end('Bad request'); }
@@ -765,6 +827,8 @@ const server = createServer(async (req, res) => {
       const bookingId = bookingForToken(db, gm[1]);
       if (bookingId == null) return send(res, 404, 'Not found', 'text/plain');
       if (gm[2] && req.method === 'POST') {
+        // Refused before the upload is read: a link must not be a way to pour photos into the server.
+        if (!checkinAllowed(bookingId, clientIp(req))) throw Object.assign(new Error('Too many tries. Please wait ten minutes and try again.'), { status: 429, dropBody: true });
         const body = await readJson(req, 8e6);
         saveCheckin(db, bookingId, body, { ip: clientIp(req), userAgent: req.headers['user-agent'] });
         return send(res, 200, { ok: true });
@@ -790,7 +854,7 @@ const server = createServer(async (req, res) => {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' });
         return res.end(renderSite(db, site, { base, preview: preview || url.searchParams.has('preview'), origin: appOrigin(db) || '' }));
       }
-      if (rest === '/terms') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); return res.end(renderTerms(db, site, { base: base || '/' })); }
+      if (rest === '/terms') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); return res.end(renderTerms(db, site, { base: base || '/', back: site.enabled || preview })); }
       if (rest === '/availability.json') {
         res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'public, max-age=120' });
         return res.end(JSON.stringify({ nights: availability(db, site.propertyId) }));
@@ -828,6 +892,8 @@ if (process.env.STR_DEMO && getSetting(db, 'demo') !== '1' && !beds24.connected)
 if (beds24.connected) clearDemo(db);
 seedEvents(db, localToday(doorSettings(db).tz));
 seedAutomations(db);
+// The owner's own listing fills the booking site as soon as there is one Beds24 property (never over demo data).
+try { if (getSetting(db, 'demo') !== '1') applyPreset(db); } catch (e) { console.error('built-in listing failed:', e.message); }
 
 // No password configured -> only reachable from this machine.
 const host = PASSWORD ? '0.0.0.0' : '127.0.0.1';
@@ -842,33 +908,41 @@ server.listen(PORT, host, () => {
   runSync().catch(e => console.error('sync failed:', e.message));
 });
 
-setInterval(() => runSync().catch(e => console.error('sync failed:', e.message)), 15 * 60000).unref();
-setInterval(() => runAutomationsSafely(), 5 * 60000).unref();
-setInterval(() => { if (notifySettings(db).enabled) runNotificationsSafely({ pollMessages: true }); }, 60000).unref();
-setInterval(() => runHASafely(), 60000).unref();
+// Every timer's work runs inside a guard. An error thrown straight out of a timer callback (reading a setting from a
+// locked or damaged database, say) is an uncaught exception: it ends the process, and Railway stops restarting it
+// after 5 crashes. Logged instead, the next tick simply tries again.
+const every = (ms, what, work) => setInterval(async () => {
+  try { await work(); } catch (e) { console.error(`${what} failed:`, e?.constructor === Error ? e.message : e); }
+}, ms).unref();
+every(15 * 60000, 'sync', () => runSync());
+every(5 * 60000, 'automated messages', () => runAutomationsSafely());
+every(60000, 'notifications', () => notifySettings(db).enabled && runNotificationsSafely({ pollMessages: true }));
+every(60000, 'Home Assistant', () => runHASafely());
 // Guests' ID photos are deleted on schedule whether or not Beds24 is connected or syncing.
 const pruneIds = () => { try { pruneCheckins(db, localToday(doorSettings(db).tz)); } catch (e) { console.error('ID cleanup failed:', e.message); } };
 pruneIds();
-setInterval(pruneIds, 3600e3).unref();
+every(3600e3, 'ID cleanup', pruneIds);
 // Door codes also run every 10 minutes on their own (a failing Beds24 sync mustn't stall them), when locks are set up.
-setInterval(() => { if (getSetting(db, 'seam_api_key')) runDoorCodes(); }, 10 * 60000).unref();
+every(10 * 60000, 'door codes', () => getSetting(db, 'seam_api_key') && runDoorCodes());
 // Event scout: weekly when switched on (checked hourly; a failed run is retried the next day).
-setInterval(async () => {
+every(3600e3, 'event scout', async () => {
   if (scouting) return;
   scouting = true;
   try { if (await autoScan(db, localToday(doorSettings(db).tz))) runNotificationsSafely(); }
-  catch (e) { console.error('event scout failed:', e.message); }
   finally { scouting = false; }
-}, 3600e3).unref();
+});
 // Tailscale (only with TS_AUTHKEY): a private route to Home Assistant. Its identity lives next to the database.
 const tailnet = startTailnet({ dataDir: dirname(DB_PATH) });
 
-// Railway sends SIGTERM on redeploy: stop taking requests, let a door-code or message run that's mid-flight finish
-// (up to 4 s, so a code Seam just made or a message just sent is recorded), then close SQLite cleanly.
+// Railway sends SIGTERM on redeploy: stop taking requests, let a door-code or message run that's mid-flight and any
+// request being answered finish (up to 4 s, so a code Seam just made or a message just sent is recorded), then close
+// SQLite cleanly. It doesn't wait for server.close() to report every connection gone: one a browser opened ahead of
+// time and never used would hold that up for the full 5 s, and Railway may not allow that long before it kills.
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => {
   tailnet?.stop();
   const quit = () => { try { db.close(); } catch {} process.exit(0); };
-  const settled = Promise.race([Promise.allSettled([doorChain, automationRun]), sleep(4000)]);
-  server.close(() => settled.then(quit));
+  const answered = async () => { while (inFlight) await sleep(25); };
+  server.close();
+  Promise.race([Promise.allSettled([doorChain, automationRun, answered()]), sleep(4000)]).then(quit);
   setTimeout(quit, 5000).unref();
 });

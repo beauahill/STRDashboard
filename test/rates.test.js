@@ -5,7 +5,7 @@ import { Beds24Client } from '../server/beds24.js';
 import { upsertProperties, upsertBookings, normalizeChannel, syncBeds24 } from '../server/sync.js';
 import { syncCalendar, readDays, planChanges, toCalendarRanges, applyChanges, recentChanges } from '../server/rates.js';
 
-const TODAY = new Date().toISOString().slice(0, 10);
+const TODAY = '2026-10-12';   // a Monday; passed to everything that would otherwise read the clock
 const day = n => new Date(Date.parse(TODAY) + n * 86400000).toISOString().slice(0, 10);
 
 /** In-memory stand-in for the Beds24 calendar API (inclusive from/to ranges, like the real one). */
@@ -77,7 +77,7 @@ test('planChanges validates input', async () => {
   const { db, cal } = setup();
   await syncCalendar(db, cal, day(0), day(39));
   const ok = { roomId: 600, from: day(1), to: day(3), price: 250 };
-  const bad = (patch, re) => assert.throws(() => planChanges(db, { ...ok, ...patch }), e => e.status === 400 && re.test(e.message));
+  const bad = (patch, re) => assert.throws(() => planChanges(db, { ...ok, ...patch }, TODAY), e => e.status === 400 && re.test(e.message));
   bad({ roomId: 999 }, /room/);
   bad({ from: day(-1) }, /Past dates/);
   bad({ to: day(0) }, /before the start/);
@@ -88,6 +88,8 @@ test('planChanges validates input', async () => {
   bad({ price: '', minStay: 1.5 }, /whole number/);
   bad({ price: '', minStay: '', block: '' }, /Enter a price/);
   bad({ weekdays: [9] }, /weekday/);
+  bad({ from: '2026-13-45' }, /start and end date/);
+  bad({ to: '2027-02-30' }, /start and end date/);
   upsertProperties(db, [{ id: -1, name: 'Guesty placeholder', roomTypes: [{ id: -1, name: 'x' }] }]);
   bad({ roomId: -1 }, /room/);
 });
@@ -98,28 +100,28 @@ test('planChanges lists only nights that change, honours weekdays, and warns', a
   upsertBookings(db, [{ id: 1, propertyId: 500, roomId: 600, status: 'confirmed', arrival: day(6), departure: day(7), firstName: 'Lee' }]);
   await syncCalendar(db, cal, day(0), day(39));
 
-  const p = planChanges(db, { roomId: 600, from: day(1), to: day(14), price: 250 });
+  const p = planChanges(db, { roomId: 600, from: day(1), to: day(14), price: 250 }, TODAY);
   assert.equal(p.selected, 14);
   assert.equal(p.changes.length, 13, 'the night already at $250 is left out');
   assert.match(p.warnings.join(' '), /already booked/);
   assert.equal(p.summary, 'Price $250');
 
-  const fri = planChanges(db, { roomId: 600, from: day(0), to: day(13), weekdays: [5, 6], minStay: 3 });
+  const fri = planChanges(db, { roomId: 600, from: day(0), to: day(13), weekdays: [5, 6], minStay: 3 }, TODAY);
   assert.equal(fri.selected, 4);
   assert.ok(fri.changes.every(c => [5, 6].includes(new Date(c.date + 'T00:00:00Z').getUTCDay())));
   assert.match(fri.summary, /Min stay 3 nights · \(Fri, Sat only\)/);
 
-  const drop = planChanges(db, { roomId: 600, from: day(1), to: day(2), price: 25 });
+  const drop = planChanges(db, { roomId: 600, from: day(1), to: day(2), price: 25 }, TODAY);
   assert.match(drop.warnings[0], /drop more than 40% \(e\.g\. \$200 → \$25\)/);
 
-  const none = planChanges(db, { roomId: 600, from: day(1), to: day(2), price: 200, minStay: 2, block: 'unblock' });
+  const none = planChanges(db, { roomId: 600, from: day(1), to: day(2), price: 200, minStay: 2, block: 'unblock' }, TODAY);
   assert.equal(none.changes.length, 0);
 });
 
 test('changes are grouped into Beds24 date ranges with the right fields', async () => {
   const { db, cal } = setup();
   await syncCalendar(db, cal, day(0), day(39));
-  const p = planChanges(db, { roomId: 600, from: day(0), to: day(13), weekdays: [5, 6], price: 300, block: 'block' });
+  const p = planChanges(db, { roomId: 600, from: day(0), to: day(13), weekdays: [5, 6], price: 300, block: 'block' }, TODAY);
   const ranges = toCalendarRanges(p);
   assert.equal(ranges.length, 2, 'two Fri–Sat weekends');
   for (const r of ranges) {
@@ -127,14 +129,14 @@ test('changes are grouped into Beds24 date ranges with the right fields', async 
     assert.equal(new Date(r.from + 'T00:00:00Z').getUTCDay(), 5);
     assert.equal(new Date(r.to + 'T00:00:00Z').getUTCDay(), 6);
   }
-  const open = toCalendarRanges(planChanges(db, { roomId: 600, from: day(1), to: day(3), block: 'unblock', minStay: 4 }));
+  const open = toCalendarRanges(planChanges(db, { roomId: 600, from: day(1), to: day(3), block: 'unblock', minStay: 4 }, TODAY));
   assert.deepEqual(open, [{ from: day(1), to: day(3), minStay: 4, override: 'none' }]);
 });
 
 test('applyChanges sends, confirms by re-reading Beds24, and logs', async () => {
   const { db, cal } = setup();
   await syncCalendar(db, cal, day(0), day(39));
-  const res = await applyChanges(db, cal, { roomId: 600, from: day(3), to: day(5), price: 275.5 });
+  const res = await applyChanges(db, cal, { roomId: 600, from: day(3), to: day(5), price: 275.5 }, TODAY);
   assert.equal(res.applied, 3);
   assert.deepEqual(res.warnings, []);
   assert.deepEqual(cal.posts[0], [{ roomId: 600, calendar: [{ from: day(3), to: day(5), price1: 275.5 }] }]);
@@ -142,7 +144,7 @@ test('applyChanges sends, confirms by re-reading Beds24, and logs', async () => 
   const [log] = recentChanges(db);
   assert.equal(log.ok, 1); assert.equal(log.nights, 3); assert.equal(log.summary, 'Price $275.5');
 
-  const again = await applyChanges(db, cal, { roomId: 600, from: day(3), to: day(5), price: 275.5 });
+  const again = await applyChanges(db, cal, { roomId: 600, from: day(3), to: day(5), price: 275.5 }, TODAY);
   assert.equal(again.applied, 0, 'nothing sent when nothing changes');
   assert.equal(cal.posts.length, 1);
 });
@@ -151,11 +153,11 @@ test('applyChanges reports Beds24 errors and values that did not stick', async (
   const { db, cal } = setup();
   await syncCalendar(db, cal, day(0), day(39));
   cal.reject = 'price too low';
-  await assert.rejects(applyChanges(db, cal, { roomId: 600, from: day(1), to: day(1), price: 99 }), /rejected the change: price too low/);
+  await assert.rejects(applyChanges(db, cal, { roomId: 600, from: day(1), to: day(1), price: 99 }, TODAY), /rejected the change: price too low/);
   assert.equal(recentChanges(db)[0].ok, 0);
 
   cal.reject = null; cal.ignoreWrites = true;
-  const res = await applyChanges(db, cal, { roomId: 600, from: day(1), to: day(2), price: 99 });
+  const res = await applyChanges(db, cal, { roomId: 600, from: day(1), to: day(2), price: 99 }, TODAY);
   assert.match(res.warnings.join(' '), /different values for 2 nights/);
 });
 
