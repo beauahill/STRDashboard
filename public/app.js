@@ -25,7 +25,7 @@ async function api(path, opts = {}) {
   const res = await fetch('/api' + path, { ...opts, body: opts.body && JSON.stringify(opts.body), headers: { 'content-type': 'application/json' } });
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && data.error === 'Login required') { showLogin(); throw new Error('login'); }
-  if (load && seq !== renderSeq) throw new Error('stale');
+  if (load && !opts.always && seq !== renderSeq) throw new Error('stale');
   if (!res.ok) throw new Error(data.error || `Request failed (${res.status}${res.statusText ? ' ' + res.statusText : ''})`);
   opts.seen?.(res.headers);
   return data;
@@ -2288,17 +2288,20 @@ async function render() {
 }
 
 async function boot(keepProp) {
+  // "always": these belong to the whole app, not to one page, so tapping a menu item while they load must not drop them.
+  const seq = renderSeq;
   try {
-    status = await api('/status');
+    status = await api('/status', { always: true });
     document.body.classList.remove('signed-out');
     setUnread(status.unreadMessages || 0);
     const cur = prop();
-    const props = await api('/properties');
+    const props = await api('/properties', { always: true });
     $('#prop').innerHTML = '<option value="">All properties</option>' + props.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join('');
     if (keepProp) $('#prop').value = cur;
     $('#prop').hidden = props.length < 2;   // nothing to filter with a single property
     stickyBanner = status.lastSyncError ? 'Last sync failed: ' + status.lastSyncError : '';
     banner(stickyBanner, true);
+    if (seq !== renderSeq && !drafts) takeDrafts();   // moved on meanwhile: keep what was typed on the new page
     await render();
   } catch (e) { if (e.message !== 'login') banner(e.message, true); }
 }
