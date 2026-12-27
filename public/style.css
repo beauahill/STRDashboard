@@ -65,7 +65,7 @@ th { font-size:12px; color:var(--mut); text-transform:uppercase; }
 .tag.cancelled{background:#6b7280} .tag.request{background:#b45309} .tag.confirmed,.tag.new{background:#15803d}
 .tag.deleted { background:none; border:1px solid var(--line); color:var(--mut); padding:0 7px; }
 /* Links that act as buttons (edit · delete, Copy, Make a new link): a finger-sized hit box without moving the text. */
-#view a[href]:not(.card):not(.att):not(:has(button)) { padding:5px 3px; margin:0 -3px; }
+#view a[href]:not(.card):not(.att):not(.btn):not(:has(button)) { padding:5px 3px; margin:0 -3px; }
 .bars { display:flex; align-items:flex-end; gap:8px; height:150px; }
 .bar { flex:1; display:flex; flex-direction:column; justify-content:flex-end; align-items:center; height:100%; font-size:11px; color:var(--mut); }
 .bar i { display:block; width:100%; background:var(--acc); border-radius:4px 4px 0 0; min-height:2px; } .bar.future i { opacity:.45; }
@@ -152,6 +152,12 @@ a.kpi-link { text-decoration:none; color:inherit; border-color:#fca5a5; }
 .att { display:block; margin-top:4px; color:inherit; }
 .composer { border-top:1px solid var(--line); padding:10px 12px; }
 .composer textarea { width:100%; resize:vertical; }
+/* A guest Beds24 can't message: links that look like the buttons beside them, and the text to send by hand. */
+a.btn { display:inline-block; color:inherit; background:var(--card); border:1px solid var(--line); border-radius:6px; padding:6px 10px; text-decoration:none; }
+#hlinks { display:contents; }
+.byhand { max-height:60vh; overflow-y:auto; }
+.handmsg { border:1px solid var(--line); border-radius:8px; padding:10px; margin-bottom:8px; }
+.handbody { white-space:normal; overflow-wrap:anywhere; max-height:9em; overflow-y:auto; font-size:14px; }
 .replies { margin-top:10px; border-top:1px dashed var(--line); padding-top:8px; max-height:300px; overflow-y:auto; }
 .replies .reply { padding:6px 0; border-bottom:1px solid var(--line); }
 @media (max-width: 800px) {

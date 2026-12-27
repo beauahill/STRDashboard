@@ -310,6 +310,38 @@ test('Rates: prices load from Beds24, preview, save, and show in the change log'
   assert.equal((await call('/api/rates/preview', { ...body, from: d(-3) })).status, 400);
 });
 
+test('Rate guard over HTTP: status on the Pricing page, nights beyond the first year priced, raise and leave', async t => {
+  const { call, posts } = await connectedApp(t, ['all:bookings', 'all:inventory', 'read:properties']);
+  assert.equal((await call('/api/pricing/settings', { roomId: 600, base: 400 })).status, 200);
+  assert.equal((await call('/api/sync', {})).status, 200);
+  const P = (await call('/api/pricing?roomId=600')).json;
+  assert.equal(P.guard.on, true);
+  assert.ok(P.guard.through, 'the guard has run and knows how far it has looked');
+  assert.ok(posts.length >= 1, 'nights beyond the first year were priced straight away');
+  assert.ok(posts.flat().every(r => r.roomId === 600 && r.calendar.every(c => c.price1 >= 180)), 'never lowered');
+
+  assert.equal((await call('/api/pricing/guard', { roomId: 600, action: 'sideways' })).status, 400);
+  assert.equal((await call('/api/pricing/guard', { roomId: 999, action: 'raise' })).status, 400);
+  const before = posts.length;
+  const raised = await call('/api/pricing/guard', { roomId: 600, action: 'raise' });
+  assert.equal(raised.status, 200, JSON.stringify(raised.json));
+  if (P.guard.review?.length) assert.ok(posts.length > before, 'the listed nights went to Beds24');
+  assert.equal((await call('/api/pricing/guard', { roomId: 600, action: 'dismiss' })).status, 200);
+  assert.deepEqual((await call('/api/pricing?roomId=600')).json.guard.review, []);
+  assert.deepEqual((await call('/api/summary')).json.rateGuard, []);
+});
+
+test('Rate guard over HTTP: a read-only invite code is refused with the reason', async t => {
+  const { call, posts } = await connectedApp(t, ['read:bookings', 'read:inventory']);
+  await call('/api/pricing/settings', { roomId: 600, base: 400 });
+  await call('/api/sync', {});
+  const r = await call('/api/pricing/guard', { roomId: 600, action: 'raise' });
+  assert.equal(r.status, 403);
+  assert.match(r.json.error, /write access to Inventory/);
+  assert.equal(posts.length, 0);
+  assert.match((await call('/api/summary')).json.rateGuard[0].title, /./, 'the dashboard says the guard could not act');
+});
+
 test('Rates: a read-only invite code can view but not save', async t => {
   const { call, posts } = await connectedApp(t, ['read:bookings', 'read:inventory']);
   const today = new Date().toISOString().slice(0, 10);
@@ -581,6 +613,8 @@ test('Direct bookings over HTTP: no Beds24 send, the message to send by hand nee
   const th = (await call('/api/inbox/thread?booking=20')).json;
   assert.deepEqual([th.canMessage, th.canReply], [false, true]);
   assert.equal((await call('/api/inbox')).json.conversations[0].canMessage, false);
+  assert.deepEqual([th.byHand.email, th.byHand.phone], ['dee@example.com', '+1 307 555 0101'], 'how to reach the guest');
+  assert.deepEqual(th.byHand.messages.map(m => [m.automation_id, m.key, m.automation, m.body]), [[1, '', 'Booking confirmation', 'Hi Dee']]);
   const refused = await call('/api/inbox/send', { bookingId: 20, message: 'Hi Dee' });
   assert.equal(refused.status, 400);
   assert.equal(refused.json.error, 'Beds24 can\'t deliver messages for direct bookings. Email or text the guest instead.');
@@ -596,6 +630,7 @@ test('Direct bookings over HTTP: no Beds24 send, the message to send by hand nee
   assert.deepEqual((await call('/api/automations/manual-sent', { automationId: 1, bookingId: 20, key: '' })).json, { ok: true });
   assert.deepEqual((await call('/api/summary')).json.automationIssues, []);
   assert.equal((await call('/api/automations')).json.history[0].status, 'sent_manual');
+  assert.deepEqual((await call('/api/inbox/thread?booking=20')).json.byHand.messages, [], 'nothing left to send, the contact details stay');
 });
 
 function fakeBeds24Listing(scopes) {

@@ -182,9 +182,13 @@ export function guardNotices(db, today) {
     }
     const days = (st.through ? Math.max(diffDays(today, st.through), 0) : BEDS24_WINDOW) + 1;
     const review = reviewList(recommend(db, r.id, { days, today }), st, s, today);
+    // One kind of problem is named outright; a mix is counted by kind, so the headline matches the nights listed under it.
     const titled = list => {
-      const ly = list.filter(x => x.kind === 'lastYear').length, miss = list.filter(x => x.kind === 'missing').length;
-      return ly ? `${plural(ly, 'night')} priced below the same night a year earlier` : miss === list.length ? `${plural(miss, 'open night')} with no price` : `${plural(list.length, 'night')} priced below an event's rate`;
+      const n = k => list.filter(x => x.kind === k).length, ly = n('lastYear'), ev = n('event'), miss = n('missing');
+      if (ly === list.length) return `${plural(ly, 'night')} priced below the same night a year earlier`;
+      if (ev === list.length) return `${plural(ev, 'night')} priced below an event's rate`;
+      if (miss === list.length) return `${plural(miss, 'open night')} with no price`;
+      return `${plural(list.length, 'night')} to check: ${[ly && `${ly} below the same night a year earlier`, ev && `${ev} below an event's rate`, miss && `${miss} with no price`].filter(Boolean).join(', ')}`;
     };
     if (review.length) out.push({ ref: `review:${r.id}`, roomId: r.id, level: 'warn', dashboard: true, count: review.length, title: titled(review), message: `${r.name}: ${describe(review, 3).replace(/\n/g, '; ')}` });
     const news = st.flaggedNew && diffDays(st.flaggedNew.day, today) <= 1 ? review.filter(x => st.flaggedNew.dates.includes(x.date)) : [];

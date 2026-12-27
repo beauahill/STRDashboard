@@ -634,7 +634,17 @@ async function api(req, res, url) {
     case 'GET /api/inbox':
       return send(res, 200, { conversations: conversations(db, { filter: q.filter, q: q.q || '' }), unread: unreadCount(db),
         error: getSetting(db, 'messages_error'), connected: beds24.connected });
-    case 'GET /api/inbox/thread': return send(res, 200, thread(db, Number(q.booking)));
+    case 'GET /api/inbox/thread': {
+      const th = thread(db, Number(q.booking));
+      // A guest Beds24 can't message (a direct booking): how to reach them, and the automated messages that are
+      // waiting for the owner to send.
+      if (th.booking && th.canReply && !th.canMessage) {
+        th.byHand = { ...db.prepare('SELECT email, phone FROM bookings WHERE id = ?').get(th.bookingId),
+          messages: db.prepare(`SELECT s.automation_id, s.key, s.body, s.scheduled_at, a.name automation FROM automation_sends s
+            JOIN automations a ON a.id = s.automation_id WHERE s.booking_id = ? AND s.status = 'manual' ORDER BY s.scheduled_at`).all(th.bookingId) };
+      }
+      return send(res, 200, th);
+    }
     case 'POST /api/inbox/refresh': {
       // Polled every minute while the inbox is open; never hit Beds24 more than twice a minute.
       const last = Number(getSetting(db, 'messages_poll') || 0);

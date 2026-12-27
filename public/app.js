@@ -98,9 +98,12 @@ async function dashboard() {
   const s = await api('/summary?' + q());
   doorInfo = s.doors || {};
   const max = Math.max(...s.months.map(m => m.revenue), 1);
+  const byHand = (s.automationIssues || []).filter(i => i.status === 'manual'), stuck = (s.automationIssues || []).filter(i => i.status !== 'manual');
   const ch = Object.entries(s.thisMonth.byChannel).sort((a, b) => b[1].revenue - a[1].revenue);
   view.innerHTML = `
-    ${s.automationIssues?.length ? `<div class="notice bad-notice"><b>Automated messages need attention</b> <a href="#/automations">Open Automations</a><ul>${s.automationIssues.map(i =>
+    ${byHand.length ? `<div class="notice"><b>${byHand.length} message${byHand.length === 1 ? '' : 's'} to send by hand</b> <span class="sub" style="color:inherit">Beds24 can't deliver messages to direct guests, so these are yours to email or text.</span><ul>${byHand.map(i =>
+      `<li><a href="#/inbox/${i.booking_id}">${esc(i.automation)} for ${esc(i.guest_name || 'a guest')}</a>${i.scheduled_at ? ` <span class="sub" style="color:inherit">due ${fmtDate(i.scheduled_at.slice(0, 10))}</span>` : ''}</li>`).join('')}</ul></div>` : ''}
+    ${stuck.length ? `<div class="notice bad-notice"><b>Automated messages need attention</b> <a href="#/automations">Open Automations</a><ul>${stuck.map(i =>
       `<li>${esc(i.automation)} to ${esc(i.guest_name || 'a guest')}: ${esc(i.error || i.status)}</li>`).join('')}</ul></div>` : ''}
     ${s.rateGuard?.length ? `<div class="notice ${s.rateGuard.some(n => n.level === 'bad') ? 'bad-notice' : ''}"><b>Prices need a look</b> <a href="#/pricing">Open Pricing</a><ul>${s.rateGuard.map(n =>
       `<li>${esc(n.title)}${n.message ? `<br><span class="sub" style="color:inherit">${esc(n.message)}</span>` : ''}</li>`).join('')}</ul></div>` : ''}
@@ -719,6 +722,51 @@ const messagesHtml = th => th.messages.map(m => {
     <div class="meta">${esc(who)} · ${new Date(m.time).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</div></div>`;
 }).join('') || '<div class="empty" style="text-align:center;padding:20px">No messages in this conversation yet.</div>';
 
+// A guest Beds24 can't message (a direct booking). The owner emails or texts instead: the guest's contact details,
+// each automated message that is waiting (ready to copy, or to open in the phone's mail or messages app), and a box
+// for anything else.
+const handLinks = (h, text, subject) => `${h.email ? `<a class="btn" href="mailto:${encodeURIComponent(h.email).replace(/%40/g, '@')}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(text)}">Email</a>` : ''}
+  ${h.phone ? `<a class="btn" href="sms:${h.phone.replace(/[^\d+]/g, '')}?&body=${encodeURIComponent(text)}">Text</a>` : ''}`;
+function byHandHtml(th) {
+  const h = th.byHand, b = th.booking, subject = `Your stay${b.property_name ? ' at ' + b.property_name : ''}`;
+  const who = b.channel === 'Direct' ? 'direct guests' : `${b.channel || 'these'} guests`;
+  return `<div class="composer byhand">
+    <div class="notice" style="margin:0 0 8px">Beds24 can't deliver messages to ${esc(who)} (only Airbnb, Booking.com and VRBO). Email or text ${esc(b.guest_name?.split(' ')[0] || 'the guest')} yourself:
+      ${h.email ? `<a href="mailto:${encodeURIComponent(h.email)}">${esc(h.email)}</a>` : ''}${h.email && h.phone ? ' · ' : ''}${h.phone ? `<a href="tel:${encodeURIComponent(h.phone.replace(/[^\d+]/g, ''))}">${esc(h.phone)}</a>` : ''}${!h.email && !h.phone ? '<b>the booking has no email or phone number: add one in Beds24.</b>' : ''}</div>
+    ${h.messages.map((m, i) => `<div class="handmsg" data-i="${i}"><div class="toolbar" style="margin:0 0 4px"><b>${esc(m.automation)}</b><span class="sub">${m.scheduled_at ? 'due ' + new Date(m.scheduled_at).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : ''}</span></div>
+      <div class="handbody">${esc(m.body || '').replace(/\n/g, '<br>')}</div>
+      <div class="toolbar" style="margin:6px 0 0"><button type="button" data-copy="${i}">Copy</button>${handLinks(h, m.body || '', subject)}
+        <button type="button" class="primary" data-handsent="${i}" style="margin-left:auto">I've sent it</button></div></div>`).join('')}
+    <textarea id="htext" rows="3" maxlength="5000" placeholder="Anything else to say? Write it here, then email or text it.">${esc(inbox.drafts[th.bookingId] || '')}</textarea>
+    <div class="toolbar" style="margin:6px 0 0"><select id="hreply"><option value="">Insert saved reply…</option>${inbox.replies.map(r => `<option value="${r.id}">${esc(r.title)}</option>`).join('')}</select>
+      <span style="margin-left:auto"></span><button type="button" id="hcopy">Copy</button><span id="hlinks">${handLinks(h, inbox.drafts[th.bookingId] || '', subject)}</span></div></div>`;
+}
+function wireByHand(th, id) {
+  const h = th.byHand, pane = $('#ithread'), subject = `Your stay${th.booking.property_name ? ' at ' + th.booking.property_name : ''}`;
+  const copy = async (text, btn) => {
+    try { await navigator.clipboard.writeText(text); btn.textContent = 'Copied'; } catch { btn.textContent = 'Select and copy it'; }
+    setTimeout(() => { btn.textContent = 'Copy'; }, 2000);
+  };
+  pane.querySelectorAll('[data-copy]').forEach(b => b.onclick = () => copy(h.messages[+b.dataset.copy].body || '', b));
+  pane.querySelectorAll('[data-handsent]').forEach(b => b.onclick = async () => {
+    const m = h.messages[+b.dataset.handsent];
+    b.disabled = true;
+    try {
+      await api('/automations/manual-sent', { method: 'POST', body: { automationId: m.automation_id, bookingId: id, key: m.key } });
+      if (inbox.booking === id) renderThread(await api('/inbox/thread?booking=' + id));
+    } catch (err) { b.disabled = false; if (err.message !== 'login') banner(err.message, true); }
+  });
+  const ta = $('#htext');
+  const sync = () => { inbox.drafts[id] = ta.value; $('#hlinks').innerHTML = handLinks(h, ta.value, subject); };
+  ta.oninput = sync;
+  $('#hcopy').onclick = e => copy(ta.value, e.target);
+  $('#hreply').onchange = e => {
+    const r = inbox.replies.find(x => x.id === +e.target.value);
+    if (r) { ta.value = (ta.value ? ta.value + '\n\n' : '') + r.body.replace(/\{(\w+)\}/g, (m0, k) => (th.vars?.[k] ? th.vars[k] : m0)); sync(); }
+    e.target.value = '';
+  };
+}
+
 function renderThread(th) {
   // The booking this pane shows. Send, reload, drafts and AI drafts use it, never whichever conversation is
   // selected by the time a button is pressed: a reply must reach the guest whose thread is on screen.
@@ -734,7 +782,7 @@ function renderThread(th) {
         ${th.door ? ` · 🔑 <b class="code">${esc(th.door.code)}</b>` : ''}</div></div>
       <button id="ireload" title="Check for new messages" style="margin-left:auto">↻</button></div>
     <div class="msgs" id="imsgs">${messagesHtml(th)}</div>
-    ${th.canReply ? `<div class="composer">
+    ${th.canReply && th.canMessage !== false ? `<div class="composer">
       <div class="toolbar" style="margin:0 0 6px"><select id="ireply"><option value="">Insert saved reply…</option>${inbox.replies.map(r => `<option value="${r.id}">${esc(r.title)}</option>`).join('')}</select>
         <a href="#" id="imanage" class="sub">${inbox.manage ? 'Hide saved replies' : 'Edit saved replies'}</a></div>
       ${status.ai ? `<div class="toolbar" style="margin:0 0 6px"><input id="iaihint" placeholder="Anything the draft should say? (optional)" style="flex:1;min-width:0" maxlength="2000">
@@ -743,8 +791,10 @@ function renderThread(th) {
       <div class="toolbar" style="margin:6px 0 0"><span class="sub" id="inote">${channelNote}</span>
         <span class="sub" id="icount" style="margin-left:auto"></span><button class="primary" id="isend">Send</button></div>
       <div id="imgr"></div></div>`
+    : th.byHand ? byHandHtml(th)
     : `<div class="sub" style="padding:10px">${b ? 'Replies can only be sent on Beds24 bookings (this one was imported from Guesty).' : 'This booking isn\'t in the app yet; press Sync.'}</div>`}`;
   scrollThread();
+  if (th.byHand) wireByHand(th, id);
   // Back through history when the list is the previous entry (opened from it); a deep link from a notification has
   // nothing behind it, so go to the list directly. Either way the hash change redraws the inbox without a thread.
   $('#iback').onclick = () => { if (history.state?.list) history.back(); else location.hash = '#/inbox'; };
@@ -752,7 +802,7 @@ function renderThread(th) {
     try { const t2 = await api('/inbox/reload', { method: 'POST', body: { bookingId: id } }); if (inbox.booking === id && $('#imsgs')) { $('#imsgs').innerHTML = messagesHtml(t2); scrollThread(); } }
     catch (err) { if (err.message !== 'login') banner(err.message, true); }
   };
-  if (!th.canReply) return;
+  if (!th.canReply || th.canMessage === false) return;
   const ta = $('#itext');
   const count = () => { $('#icount').textContent = ta.value.length > 4000 ? `${ta.value.length}/5000` : ''; inbox.drafts[id] = ta.value; };
   ta.oninput = count; count();
@@ -1309,7 +1359,8 @@ async function automationsView() {
   const A = await api('/automations');
   if (!live()) return;
   const sendTag = st => ({ sent: '<span class="ok">✓ sent</span>', failed: '<span class="bad">✗ failed</span>', waiting: '<span class="warn">⏳ waiting</span>',
-    pending: '<span class="sub">pending</span>', skipped: '<span class="sub">skipped</span>', scheduled: '<span class="sub">scheduled</span>' })[st] || esc(st);
+    pending: '<span class="sub">pending</span>', skipped: '<span class="sub">skipped</span>', scheduled: '<span class="sub">scheduled</span>',
+    manual: '<span class="warn">✉ send by hand</span>', sent_manual: '<span class="ok">✓ sent by hand</span>' })[st] || esc(st);
   const vars = [...A.builtins, ...new Set(A.properties.flatMap(p => Object.keys(p.vars)))];
   const editor = a => {
     const timed = ['arrival', 'departure'].includes(a.anchor);
@@ -1343,12 +1394,12 @@ async function automationsView() {
       </div>
       <div class="stack" style="max-width:none">
         <div class="card" style="overflow-x:auto"><h3>Coming up (14 days)</h3>${A.upcoming.length ? `<table class="pv"><tr><th>When</th><th>Message</th><th>Guest</th><th></th></tr>${A.upcoming.map(u => `<tr>
-          <td>${new Date(u.when).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: A.tz })}</td><td>${esc(u.automation)}${u.missing.length ? `<div class="warn sub">needs {${u.missing.join('}, {')}}</div>` : ''}</td>
+          <td>${new Date(u.when).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: A.tz })}</td><td>${esc(u.automation)}${u.missing.length ? `<div class="warn sub">needs {${u.missing.join('}, {')}}</div>` : ''}${u.byHand ? '<div class="sub">direct booking: yours to email or text</div>' : ''}</td>
           <td>${esc(u.guest || 'Guest')}</td><td><a href="#" data-pv="${encodeURIComponent(u.preview)}">preview</a> · <a href="#" data-skip="${u.automationId}:${u.bookingId}">skip</a></td></tr>`).join('')}</table>`
           : '<div class="empty">Nothing scheduled. Switch on an automation to see what it will send.</div>'}</div>
         <div class="card" style="overflow-x:auto"><h3>Recently</h3>${A.history.length ? `<table class="pv"><tr><th>Time</th><th>Message</th><th>Guest</th><th>Status</th></tr>${A.history.slice(0, 25).map(h => `<tr>
           <td>${h.updated_at ? new Date(h.updated_at).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: A.tz }) : ''}</td><td>${esc(h.automation)}</td>
-          <td>${esc(h.guest_name || '')}</td><td>${sendTag(h.status)}${h.error ? `<div class="sub">${esc(h.error)}</div>` : ''}</td></tr>`).join('')}</table>` : '<div class="empty">No automated messages yet.</div>'}</div>
+          <td>${esc(h.guest_name || '')}</td><td>${sendTag(h.status)}${h.status === 'manual' ? ` <a href="#/inbox/${h.booking_id}">Open</a>` : h.error ? `<div class="sub">${esc(h.error)}</div>` : ''}</td></tr>`).join('')}</table>` : '<div class="empty">No automated messages yet.</div>'}</div>
         <div class="card"><h3>Property details</h3><div class="sub">Your own fill-ins for messages, e.g. <code>{wifi_password}</code>. Built in: ${A.builtins.map(b => `<code>{${b}}</code>`).join(' ')}</div>
           ${A.properties.map(p => `<form class="stack pvars" data-prop="${p.id}" style="max-width:none;margin-top:8px"><b>${esc(p.name)}</b>
             ${[...Object.entries(p.vars), ['', ''], ['', '']].map(([k, v]) => `<div class="toolbar" style="margin:0"><input name="k" value="${esc(k)}" placeholder="name, e.g. wifi_name" aria-label="Fill-in name" style="width:12em"><input name="v" value="${esc(v)}" placeholder="value" aria-label="Fill-in value" style="flex:1;min-width:120px"></div>`).join('')}
