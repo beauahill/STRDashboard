@@ -151,7 +151,7 @@ Do one channel at a time, and check each before moving on.
 - [ ] Watch the first few days closely: a new booking on each channel should appear in Beds24, the
       dashboard and Turno.
 - [ ] Only then cancel Guesty. Keep the history export.
-- [ ] In Railway, enter the three settings in DEPLOY.md §4a (health check, restart policy, shutdown time).
+- [ ] In Railway, enter the four settings in DEPLOY.md §4a (health check, restart policy, shutdown time, builder).
       They used to come from a file in this repository that Railway stops reading on 1 January 2027.
 
 **Things only the live account can show** (the app is tested against a stand-in for Beds24; check these once

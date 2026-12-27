@@ -33,7 +33,7 @@ Service → **Settings → Networking → Generate Domain**. If it asks for a po
 You'll get something like `https://strdashboard-production.up.railway.app`. That's the app's address.
 (You can attach your own domain later on the same screen.)
 
-## 4a. Three settings to enter by hand
+## 4a. Four settings to enter by hand
 
 The repository carries these settings in a file (`railway.json`), but **Railway stops reading that file on
 January 1, 2027**, and never reads it for services created after it was deprecated. Enter them in the dashboard
@@ -46,9 +46,12 @@ once and it no longer matters:
    the old version no time at all to finish when you redeploy; with this, a door code being programmed or a guest
    message being sent at that moment is finished and recorded first.
 
-**Settings → Build → Builder** should already say **Dockerfile** (Railway picks up the `Dockerfile` by itself).
+4. Service → **Settings → Build → Builder**: choose **Dockerfile**. Railway uses a `Dockerfile` it finds in the
+   repository even when this says Railpack, but choosing it leaves nothing to detection: the app needs the Node
+   version and the Tailscale program that the `Dockerfile` installs.
+
 If Settings shows a **Config File** path, you can leave it: the settings above take over when the file stops
-being read.
+being read. After the next deploy, the build log should start with a line saying it is using the Dockerfile.
 
 ## 5. Deploy from `main`
 
